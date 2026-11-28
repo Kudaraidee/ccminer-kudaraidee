@@ -1003,11 +1003,13 @@ int share_result(int result, int pooln, double sharediff, const char *reason)
 	char solved[16] = { 0 };
 	char s[32] = { 0 };
 	double hashrate = 0.;
+	double latest_hashrate = 0.;
 	struct pool_infos *p = &pools[pooln];
 
 	pthread_mutex_lock(&stats_lock);
 	for (int i = 0; i < opt_n_threads; i++) {
 		hashrate += stats_get_speed(i, thr_hashrates[i]);
+		latest_hashrate += thr_hashrates[i];
 	}
 	pthread_mutex_unlock(&stats_lock);
 
@@ -1019,7 +1021,7 @@ int share_result(int result, int pooln, double sharediff, const char *reason)
 
 	global_hashrate = llround(hashrate);
 
-	format_hashrate(hashrate, s);
+	format_hashrate(opt_algo == ALGO_XHASH ? latest_hashrate : hashrate, s);
 	if (opt_showdiff) {
 		char sd[FORMAT_DIFF_LEN];
 		snprintf(suppl, sizeof(suppl), "diff %s", format_diff(sharediff, sd, sizeof(sd)));
@@ -3408,7 +3410,7 @@ static void *miner_thread(void *userdata)
 			rc = scanhash_meraki(thr_id, &work, max_nonce, &hashes_done);
 			break;
 		case ALGO_XHASH:
-			rc = scanhash_xhash(thr_id, &work, max_nonce, &hashes_done);
+			rc = scanhash_xhash(thr_id, &work, &hashes_done, &tv_start);
 			break;
 		case ALGO_SHA3D:
 			rc = scanhash_sha3d(thr_id, &work, max_nonce, &hashes_done);

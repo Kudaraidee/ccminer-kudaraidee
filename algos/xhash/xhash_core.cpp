@@ -167,9 +167,10 @@ extern "C" int xhash_core_ensure(void *handle, int epoch, int *regenerated)
 
 	s->light_items = light_items;
 	s->dag_items = dag_items;
-	xhash_cuda_set_constants(s->d_dag, dag_items, s->d_light, light_items);
-	xhash_cuda_generate_dag(dag_bytes, DAG_BLOCKS, DAG_THREADS);
-	if (!report_cuda_error(s, cudaGetLastError(), "DAG generation")) return 0;
+	if (!report_cuda_error(s, xhash_cuda_set_constants(s->d_dag, dag_items, s->d_light, light_items),
+		"DAG constants")) return 0;
+	if (!report_cuda_error(s, xhash_cuda_generate_dag(dag_bytes, DAG_BLOCKS, DAG_THREADS),
+		"DAG generation")) return 0;
 
 	s->ctx = std::move(ctx);
 	s->epoch = epoch;
@@ -194,27 +195,20 @@ extern "C" int xhash_core_selftest(void *handle, int epoch)
 	uint64_t target = 0;
 	for (int i = 0; i < 8; ++i) target = (target << 8) | expected.final_hash.bytes[i];
 
-	xhash_cuda_set_header(header.bytes);
-	xhash_cuda_set_target(target);
+	if (!report_cuda_error(s, xhash_cuda_set_header(header.bytes), "self-test header")) return 0;
+	if (!report_cuda_error(s, xhash_cuda_set_target(target), "self-test target")) return 0;
 
 	// Both search variants must agree with the CPU reference: the faster one
 	// is chosen by xhash_core_tune(), so a bug in either must not go unnoticed.
 	for (int v = 0; v < 2; ++v)
 	{
-		xhash_cuda_search(1, 32, s->h_results, nonce, v);
-		if (!report_cuda_error(s, cudaGetLastError(), "self-test search")) return 0;
+		if (!report_cuda_error(s, xhash_cuda_search(1, 32, s->h_results, nonce, v),
+			"self-test search")) return 0;
 
-		const uint32_t found = s->h_results->count < XHASH_MAX_SEARCH_RESULTS ?
-			s->h_results->count : XHASH_MAX_SEARCH_RESULTS;
-		bool ok = false;
-		for (uint32_t i = 0; i < found; ++i)
+		const xhash_search_result &r = s->h_results->result[0];
+		if (s->h_results->count != 1 || r.gid != 0 || !mix_matches(r, expected.mix_hash))
 		{
-			const xhash_search_result &r = s->h_results->result[i];
-			if (r.gid == 0 && mix_matches(r, expected.mix_hash)) { ok = true; break; }
-		}
-		if (!ok)
-		{
-			std::fprintf(stderr, "XHash self-test FAILED for variant %d (GPU mix != CPU reference)\n", v);
+			std::fprintf(stderr, "XHash self-test FAILED for variant %d (unexpected GPU result)\n", v);
 			return 0;
 		}
 	}
@@ -227,7 +221,6 @@ extern "C" int xhash_core_tune(void *handle, uint32_t throughput)
 	if (!s || !s->ctx || !s->d_dag || !throughput) return -1;
 
 	const uint32_t block = SEARCH_THREADS;
-	const uint32_t grid = (throughput + block - 1) / block;
 	const unsigned batches = 8;
 	const char *const names[2] = {"standard", "dedup"};
 	double rates[2] = {0.0, 0.0};
@@ -237,34 +230,31 @@ extern "C" int xhash_core_tune(void *handle, uint32_t throughput)
 	// timed runs only measure kernel throughput (no result-buffer traffic).
 	unsigned char header[32];
 	for (int i = 0; i < 32; ++i) header[i] = (unsigned char)(i * 13 + 7);
-	xhash_cuda_set_header(header);
-	xhash_cuda_set_target(0);
+	if (!report_cuda_error(s, xhash_cuda_set_header(header), "tuning header")) return -1;
+	if (!report_cuda_error(s, xhash_cuda_set_target(0), "tuning target")) return -1;
 
 	for (int v = 0; v < 2; ++v)
 	{
 		cudaEvent_t start, stop;
-		if (cudaEventCreate(&start) != cudaSuccess) return -1;
-		if (cudaEventCreate(&stop) != cudaSuccess) { cudaEventDestroy(start); return -1; }
-
-		// Warm up both compiled variants before timing either one.
-		xhash_cuda_search(grid, block, s->h_results, 0, v);
-		if (cudaGetLastError() != cudaSuccess)
-		{
-			cudaEventDestroy(start); cudaEventDestroy(stop);
+		if (!report_cuda_error(s, cudaEventCreate(&start), "tuning start event")) return -1;
+		if (!report_cuda_error(s, cudaEventCreate(&stop), "tuning stop event")) {
+			cudaEventDestroy(start);
 			return -1;
 		}
 
-		cudaEventRecord(start);
-		for (unsigned b = 0; b < batches; ++b)
-			xhash_cuda_search(grid, block, s->h_results, (uint64_t)b * throughput, v);
-		cudaEventRecord(stop);
-		cudaEventSynchronize(stop);
+		cudaError_t err = xhash_cuda_search(throughput, block, s->h_results, 0, v);
+		if (err == cudaSuccess) err = cudaEventRecord(start);
+		for (unsigned b = 0; b < batches && err == cudaSuccess; ++b)
+			err = xhash_cuda_search(throughput, block, s->h_results, (uint64_t)b * throughput, v);
+		if (err == cudaSuccess) err = cudaEventRecord(stop);
+		if (err == cudaSuccess) err = cudaEventSynchronize(stop);
 
 		float ms = 0.0f;
-		cudaEventElapsedTime(&ms, start, stop);
+		if (err == cudaSuccess) err = cudaEventElapsedTime(&ms, start, stop);
 		cudaEventDestroy(start);
 		cudaEventDestroy(stop);
-		if (ms <= 0.0f || cudaGetLastError() != cudaSuccess) continue;
+		if (!report_cuda_error(s, err, "kernel tuning")) return -1;
+		if (ms <= 0.0f) continue;
 
 		// ms is milliseconds: hashes/ms -> hashes/s is x1000.
 		rates[v] = (double)batches * throughput / (double)ms * 1000.0;
@@ -283,15 +273,13 @@ extern "C" int xhash_core_search(void *handle, const unsigned char header[32], u
 	unsigned char mix_out[32], unsigned char final_out[32])
 {
 	core_state *s = static_cast<core_state *>(handle);
-	if (!s || !s->ctx) return -1;
+	if (!s || !s->ctx || !s->d_dag || !throughput) return -1;
 
-	xhash_cuda_set_header(header);
-	xhash_cuda_set_target(top64_be(target));
-
-	const uint32_t block = SEARCH_THREADS;
-	const uint32_t grid = (throughput + block - 1) / block;
-	xhash_cuda_search(grid, block, s->h_results, start_nonce, s->kernel_variant);
-	if (!report_cuda_error(s, cudaGetLastError(), "search")) return -1;
+	if (!report_cuda_error(s, xhash_cuda_set_header(header), "search header")) return -1;
+	if (!report_cuda_error(s, xhash_cuda_set_target(top64_be(target)), "search target")) return -1;
+	if (!report_cuda_error(s,
+		xhash_cuda_search(throughput, SEARCH_THREADS, s->h_results, start_nonce, s->kernel_variant),
+		"search")) return -1;
 
 	const uint32_t found = s->h_results->count < XHASH_MAX_SEARCH_RESULTS ?
 		s->h_results->count : XHASH_MAX_SEARCH_RESULTS;

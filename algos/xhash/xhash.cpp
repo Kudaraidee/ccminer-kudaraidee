@@ -15,16 +15,32 @@
 #include "cuda/helper.cuh"
 
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 static void   *s_core[MAX_GPUS]   = { 0 };
 static bool    s_init[MAX_GPUS]   = { 0 };
 static bool    s_selftested[MAX_GPUS] = { 0 };
 static bool    s_tuned[MAX_GPUS] = { 0 };
-static uint64_t s_cursor[MAX_GPUS] = { 0 };
-static uint32_t s_sig[MAX_GPUS]    = { 0 };
-static bool    s_sig_set[MAX_GPUS] = { 0 };
-static int     s_epoch[MAX_GPUS]   = { -1 };
 static bool    s_nojob_logged[MAX_GPUS] = { 0 };
+
+struct nonce_range
+{
+	char job_id[sizeof(((struct work *)0)->job_id)];
+	unsigned char header[32];
+	unsigned char seed[32];
+	unsigned char target[32];
+	uint64_t prefix;
+	unsigned prefix_len;
+	int epoch;
+	uint64_t cursor;
+	uint64_t last;
+	bool initialized;
+	bool exhausted;
+};
+
+static nonce_range s_ranges[MAX_GPUS] = {};
 
 // Parallax seeds every 720 blocks. If the seed hash is not recognised, fall
 // back to the height supplied by the pool.
@@ -41,8 +57,10 @@ static int xhash_epoch_for_work(struct work *work)
 	return (int)(work->height / 720u);
 }
 
-extern "C" int scanhash_xhash(int thr_id, struct work *work, uint32_t max_nonce, unsigned long *hashes_done)
+extern "C" int scanhash_xhash(int thr_id, struct work *work, unsigned long *hashes_done,
+	struct timeval *scan_start)
 {
+	*hashes_done = 0;
 	const int dev_id = device_map[thr_id];
 
 	// --benchmark: deterministic epoch-0 job with an easy share target.
@@ -64,7 +82,6 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, uint32_t max_nonce,
 			s_nojob_logged[thr_id] = true;
 			gpulog(LOG_WARNING, thr_id, "XHash: job has no kawpow header/target");
 		}
-		*hashes_done = 0;
 		return 0;
 	}
 
@@ -72,7 +89,46 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, uint32_t max_nonce,
 	const int epoch = xhash_epoch_for_work(work);
 	if (epoch < 0) {
 		gpulog(LOG_ERR, thr_id, "XHash: could not determine epoch from seed/height");
-		*hashes_done = 0;
+		return 0;
+	}
+
+	const unsigned plen = work->xhash_prefix_len;
+	if (plen >= 8) {
+		gpulog(LOG_ERR, thr_id, "XHash: extranonce prefix consumes the whole nonce");
+		return 0;
+	}
+
+	nonce_range &range = s_ranges[thr_id];
+	if (!range.initialized || strcmp(range.job_id, work->job_id) ||
+		range.prefix != work->xhash_prefix ||
+		range.prefix_len != plen || range.epoch != epoch ||
+		memcmp(range.header, work->kawpow_header, sizeof(range.header)) ||
+		memcmp(range.seed, work->kawpow_seed, sizeof(range.seed)) ||
+		memcmp(range.target, work->kawpow_target, sizeof(range.target))) {
+		memcpy(range.job_id, work->job_id, sizeof(range.job_id));
+		memcpy(range.header, work->kawpow_header, sizeof(range.header));
+		memcpy(range.seed, work->kawpow_seed, sizeof(range.seed));
+		memcpy(range.target, work->kawpow_target, sizeof(range.target));
+		range.prefix = work->xhash_prefix;
+		range.prefix_len = plen;
+		range.epoch = epoch;
+		range.initialized = true;
+
+		// Split the inclusive suffix range across miner threads without
+		// forming mask + 1, which can overflow for an empty prefix.
+		const uint64_t mask = UINT64_MAX >> (8 * plen);
+		const uint64_t threads = opt_n_threads;
+		const uint64_t thread = thr_id;
+		const uint64_t per_thread = mask / threads;
+		const uint64_t extra = mask % threads + 1;
+		range.cursor = thread * per_thread + (thread < extra ? thread : extra);
+		range.exhausted = per_thread == 0 && thread >= extra;
+		if (!range.exhausted)
+			range.last = range.cursor + per_thread - (thread >= extra);
+	}
+
+	if (range.exhausted || !throughput) {
+		usleep(10000);
 		return 0;
 	}
 
@@ -95,57 +151,46 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, uint32_t max_nonce,
 	int regenerated = 0;
 	if (!xhash_core_ensure(s_core[thr_id], epoch, &regenerated)) {
 		gpulog(LOG_ERR, thr_id, "XHash: DAG build failed for epoch %d", epoch);
-		*hashes_done = 0;
 		return 0;
 	}
 	if (regenerated && !opt_quiet)
 		gpulog(LOG_INFO, thr_id, "XHash DAG ready (epoch %d)", epoch);
-	s_epoch[thr_id] = epoch;
 
 	if (!s_selftested[thr_id]) {
-		if (xhash_core_selftest(s_core[thr_id], epoch))
-			s_selftested[thr_id] = true;
-		else
-			gpulog(LOG_WARNING, thr_id, "XHash self-test FAILED (GPU/CPU mismatch)");
+		if (!xhash_core_selftest(s_core[thr_id], epoch)) {
+			gpulog(LOG_ERR, thr_id, "XHash self-test failed");
+			return 0;
+		}
+		s_selftested[thr_id] = true;
 	}
 
-	// Pick the faster of the two search kernels for this GPU; the DAG is up
-	// and the real throughput is known at this point.
 	if (!s_tuned[thr_id]) {
-		if (xhash_core_tune(s_core[thr_id], throughput) >= 0)
-			s_tuned[thr_id] = true;
+		if (xhash_core_tune(s_core[thr_id], throughput) < 0)
+			return 0;
+		s_tuned[thr_id] = true;
 	}
 
-	// Reset the cursor on a genuinely new job.
-	uint32_t sig = 2166136261u;
-	for (int i = 0; i < 32; i++) { sig ^= work->kawpow_header[i]; sig *= 16777619u; }
-	for (int i = 0; i < 32; i++) { sig ^= work->kawpow_target[i]; sig *= 16777619u; }
-	for (int i = 0; i < 32; i++) { sig ^= work->kawpow_seed[i]; sig *= 16777619u; }
-	sig ^= (uint32_t)epoch; sig *= 16777619u;
-	sig ^= (uint32_t)work->xhash_prefix; sig *= 16777619u;
-	if (!s_sig_set[thr_id] || sig != s_sig[thr_id]) {
-		s_sig[thr_id] = sig;
-		s_sig_set[thr_id] = true;
-		s_cursor[thr_id] = (uint64_t)thr_id << 40; // disjoint sub-ranges
-	}
-
-	const unsigned plen = work->xhash_prefix_len;
-	if (plen >= 8) {
-		gpulog(LOG_ERR, thr_id, "XHash: extranonce prefix consumes the whole nonce");
-		*hashes_done = 0;
-		return 0;
-	}
-	const uint64_t mask = (~0ULL) >> (8 * plen);
-	uint64_t cursor = s_cursor[thr_id] & mask;
-	uint64_t start_nonce = work->xhash_prefix | cursor;
+	const uint64_t last_offset = range.last - range.cursor;
+	const uint32_t batch = last_offset < throughput ? (uint32_t)(last_offset + 1) : throughput;
+	const uint64_t start_nonce = range.prefix | range.cursor;
 
 	uint64_t found_nonce = 0;
 	unsigned char mix[32], final[32];
+	// Start timing after DAG generation, self-test and kernel tuning.
+	gettimeofday(scan_start, NULL);
 	int rc = xhash_core_search(s_core[thr_id], work->kawpow_header, start_nonce,
-		work->kawpow_target, throughput, &found_nonce, mix, final);
+		work->kawpow_target, batch, &found_nonce, mix, final);
 
-	*hashes_done = throughput;
-	s_cursor[thr_id] = (cursor + throughput) & mask;
+	if (rc == -1) {
+		gpulog(LOG_ERR, thr_id, "XHash: search batch failed");
+		return 0;
+	}
+
+	*hashes_done = batch;
+	if (last_offset == batch - 1)
+		range.exhausted = true;
+	else
+		range.cursor += batch;
 
 	if (rc == 1) {
 		work->kawpow_nonce = found_nonce;
@@ -162,8 +207,6 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, uint32_t max_nonce,
 		gpu_increment_reject(thr_id);
 		if (!opt_quiet)
 			gpulog(LOG_WARNING, thr_id, "XHash result does not validate on CPU!");
-	} else if (rc < 0) {
-		gpulog(LOG_ERR, thr_id, "XHash: kernel launch failed");
 	}
 	return 0;
 }
@@ -172,9 +215,8 @@ extern "C" void free_xhash(int thr_id)
 {
 	if (!s_init[thr_id]) return;
 	if (s_core[thr_id]) { xhash_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
-	s_sig_set[thr_id] = false;
+	s_ranges[thr_id].initialized = false;
 	s_selftested[thr_id] = false;
 	s_tuned[thr_id] = false;
-	s_epoch[thr_id] = -1;
 	s_init[thr_id] = false;
 }

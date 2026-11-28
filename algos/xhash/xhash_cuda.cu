@@ -17,13 +17,15 @@
 		(dst)[xhash_i] = (src)[xhash_i]
 
 template <bool DedupOffsets>
-__global__ void xhash_search_kernel(volatile xhash_search_results *g_output, uint64_t start_nonce)
+__global__ void xhash_search_kernel(volatile xhash_search_results *g_output, uint64_t start_nonce,
+	uint32_t count)
 {
 	uint32_t const gid = blockIdx.x * blockDim.x + threadIdx.x;
 	uint2 mix[4];
 
-	// compute_hash() returns true when the hash misses the target.
-	if (compute_hash<DedupOffsets>(start_nonce + gid, mix))
+	// All warp lanes must participate in the shuffles, including padding lanes.
+	const uint64_t nonce = start_nonce + (gid < count ? gid : 0);
+	if (compute_hash<DedupOffsets>(nonce, mix) || gid >= count)
 		return;
 
 	uint32_t index = atomicInc((uint32_t *)&g_output->count, 0xffffffff);
@@ -87,27 +89,28 @@ __global__ void xhash_calculate_dag_item(uint32_t start)
 
 #define CHECK_CUDA(call) do { cudaError_t err = (call); if (err != cudaSuccess) { \
 	fprintf(stderr, "XHash CUDA error: %s (%s:%d)\n", cudaGetErrorString(err), __FILE__, __LINE__); \
-	return; } } while (0)
+	return err; } } while (0)
 
-extern "C" void xhash_cuda_set_constants(void *dag, uint32_t dag_items, void *light, uint32_t light_items)
+extern "C" cudaError_t xhash_cuda_set_constants(void *dag, uint32_t dag_items, void *light, uint32_t light_items)
 {
 	CHECK_CUDA(cudaMemcpyToSymbol(d_dag, &dag, sizeof(dag)));
 	CHECK_CUDA(cudaMemcpyToSymbol(d_dag_size, &dag_items, sizeof(dag_items)));
 	CHECK_CUDA(cudaMemcpyToSymbol(d_light, &light, sizeof(light)));
 	CHECK_CUDA(cudaMemcpyToSymbol(d_light_size, &light_items, sizeof(light_items)));
+	return cudaSuccess;
 }
 
-extern "C" void xhash_cuda_set_header(const unsigned char header[32])
+extern "C" cudaError_t xhash_cuda_set_header(const unsigned char header[32])
 {
-	CHECK_CUDA(cudaMemcpyToSymbol(d_header, header, 32));
+	return cudaMemcpyToSymbol(d_header, header, 32);
 }
 
-extern "C" void xhash_cuda_set_target(uint64_t target)
+extern "C" cudaError_t xhash_cuda_set_target(uint64_t target)
 {
-	CHECK_CUDA(cudaMemcpyToSymbol(d_target, &target, sizeof(target)));
+	return cudaMemcpyToSymbol(d_target, &target, sizeof(target));
 }
 
-extern "C" void xhash_cuda_generate_dag(uint64_t dag_bytes, uint32_t blocks, uint32_t threads)
+extern "C" cudaError_t xhash_cuda_generate_dag(uint64_t dag_bytes, uint32_t blocks, uint32_t threads)
 {
 	const uint32_t work = (uint32_t)(dag_bytes / sizeof(hash64_t));
 	const uint32_t run = blocks * threads;
@@ -127,16 +130,18 @@ extern "C" void xhash_cuda_generate_dag(uint64_t dag_bytes, uint32_t blocks, uin
 		CHECK_CUDA(cudaGetLastError());
 		CHECK_CUDA(cudaDeviceSynchronize());
 	}
+	return cudaSuccess;
 }
 
-extern "C" void xhash_cuda_search(uint32_t grid, uint32_t block, xhash_search_results *output,
+extern "C" cudaError_t xhash_cuda_search(uint32_t count, uint32_t block, xhash_search_results *output,
 	uint64_t start_nonce, unsigned kernel)
 {
+	const uint32_t grid = 1 + (count - 1) / block;
 	output->count = 0;
 	if (kernel == 1)
-		xhash_search_kernel<true><<<grid, block>>>((volatile xhash_search_results *)output, start_nonce);
+		xhash_search_kernel<true><<<grid, block>>>((volatile xhash_search_results *)output, start_nonce, count);
 	else
-		xhash_search_kernel<false><<<grid, block>>>((volatile xhash_search_results *)output, start_nonce);
+		xhash_search_kernel<false><<<grid, block>>>((volatile xhash_search_results *)output, start_nonce, count);
 	CHECK_CUDA(cudaGetLastError());
-	CHECK_CUDA(cudaDeviceSynchronize());
+	return cudaDeviceSynchronize();
 }

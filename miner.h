@@ -392,7 +392,7 @@ extern uint32_t pearl_proof_put(char *b64);
 extern char *pearl_proof_take(uint32_t id);
 extern int scanhash_kawpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_kawpow(int thr_id);
-extern int scanhash_xhash(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
+extern int scanhash_xhash(int thr_id, struct work* work, unsigned long *hashes_done, struct timeval *scan_start);
 extern void free_xhash(int thr_id);
 extern int scanhash_meowpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_meowpow(int thr_id);
