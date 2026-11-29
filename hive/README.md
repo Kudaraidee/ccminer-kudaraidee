@@ -39,6 +39,21 @@ root folder as `/hive/miners/custom/ccminer-kudaraidee-linux`. Do not rename the
 archive or the root folder: a mismatch makes the agent report
 `No ccminer-kudaraidee-linux/h-manifest.conf`.
 
+`custom-get` keeps a copy of the archive in
+`/hive/miners/custom/downloads/`. If you reinstall the same version after the
+archive has changed (for example the corrected v1.4.0 package), use `-f` so the
+cached copy is discarded:
+
+```bash
+custom-get https://example.org/ccminer-kudaraidee-linux-v1.4.0.tar.gz -f
+```
+
+Without `-f` the old cached file is reused and the extracted folder names in
+the error message still show `ccminer-kudaraidee/`. Check the cached archive
+with `sha256sum /hive/miners/custom/downloads/ccminer-kudaraidee-linux-v1.4.0.tar.gz`;
+the corrected package is
+`e47816555a6e839abff30dc273bdf7b34642c7ed3c802397e056ba77f963bdb2`.
+
 Then select **Custom** as the miner in the Flight Sheet, choose
 `ccminer-kudaraidee-linux` and fill in:
 
