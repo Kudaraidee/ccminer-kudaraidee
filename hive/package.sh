@@ -12,6 +12,14 @@ miner_name="$(sed -n 's/^CUSTOM_NAME=//p' "$manifest" | head -n 1)"
 version="$(sed -n 's/^CUSTOM_VERSION=//p' "$manifest" | head -n 1)"
 binary="$srcdir/build-linux/ccminer"
 
+# HiveOS images do not always ship libgomp.so.1. Bundle an old, widely
+# compatible build (Ubuntu 18.04 gcc-8; needs only glibc <= 2.17) so the miner
+# starts without touching the rig's apt repo.
+libgomp="$here/libgomp.so.1"
+libgomp_deb_url="http://archive.ubuntu.com/ubuntu/pool/main/g/gcc-8/libgomp1_8.4.0-1ubuntu1~18.04_amd64.deb"
+libgomp_deb_sha="2fb511a931d0510d22313fad065c951e04431d75d4e6160e1d80d29e88748c8a"
+libgomp_sha="52f2fd740a867ec93bb8404372f6c6e06690be52933911517fd03f16ac5fd322"
+
 if [[ -z $miner_name || -z $version ]]; then
 	echo "CUSTOM_NAME and CUSTOM_VERSION must be set in $manifest" >&2
 	exit 1
@@ -21,12 +29,24 @@ if [[ ! -x $binary ]]; then
 	"$srcdir/build.sh"
 fi
 
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+if [[ ! -f $libgomp ]]; then
+	echo "Downloading libgomp.so.1 (Ubuntu 18.04 gcc-8) ..." >&2
+	curl -fsSL -o "$tmp/libgomp1.deb" "$libgomp_deb_url"
+	echo "$libgomp_deb_sha  $tmp/libgomp1.deb" | sha256sum -c - >/dev/null
+	dpkg-deb -x "$tmp/libgomp1.deb" "$tmp/root"
+	install -m 0755 "$tmp/root/usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0" "$libgomp"
+fi
+echo "$libgomp_sha  $libgomp" | sha256sum -c - >/dev/null
+
+stage="$tmp/stage"
 minerdir="$stage/$miner_name"
 mkdir -p "$minerdir"
 
 install -m 0755 "$binary" "$minerdir/ccminer"
+install -m 0755 "$libgomp" "$minerdir/libgomp.so.1"
 install -m 0755 "$here/h-config.sh" "$minerdir/h-config.sh"
 install -m 0755 "$here/h-run.sh" "$minerdir/h-run.sh"
 install -m 0755 "$here/h-stats.sh" "$minerdir/h-stats.sh"

@@ -39,6 +39,11 @@ root folder as `/hive/miners/custom/ccminer-kudaraidee-linux`. Do not rename the
 archive or the root folder: a mismatch makes the agent report
 `No ccminer-kudaraidee-linux/h-manifest.conf`.
 
+The archive also contains `libgomp.so.1` (Ubuntu 18.04 gcc-8 build, LGPL with
+the GCC Runtime Library Exception), and `h-run.sh` prepends the miner directory
+to `LD_LIBRARY_PATH`. This avoids the `libgomp.so.1: cannot open shared object
+file` error on HiveOS images that do not ship the OpenMP runtime.
+
 `custom-get` keeps a copy of the archive in
 `/hive/miners/custom/downloads/`. If you reinstall the same version after the
 archive has changed (for example the corrected v1.4.0 package), use `-f` so the

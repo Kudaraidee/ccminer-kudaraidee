@@ -5,6 +5,9 @@ ccminer
 # generated HiveOS custom-miner archives
 ccminer-kudaraidee*.tar.gz
 
+# cached runtime fetched by hive/package.sh
+hive/libgomp.so.1
+
 # out-of-tree Linux build dir (keeps the shared source tree clean; avoids the
 # ccminer/ dir name collision with the Windows MSBuild IntDir)
 build-linux/

@@ -14,6 +14,7 @@
 - Added HiveOS custom-miner integration for configuration, startup, and stats. After building, run `./hive/package.sh` to create `ccminer-kudaraidee-linux-v1.4.0.tar.gz`.
 - The published archive has a single `ccminer-kudaraidee-linux/` root folder and `CUSTOM_NAME=ccminer-kudaraidee-linux`, matching what `custom-get` expects. Install it with `custom-get <URL>/ccminer-kudaraidee-linux-v1.4.0.tar.gz`, select **Custom → ccminer-kudaraidee-linux** in the Flight Sheet, and set `--neb-dataset=/hive/miners/custom/ccminer-kudaraidee-linux/neb-datasets.bin`.
 - When reinstalling the same version after an archive correction, use `custom-get <URL> -f`: HiveOS caches the tarball in `/hive/miners/custom/downloads/` and otherwise reuses the old copy.
+- The HiveOS archive bundles a compatible `libgomp.so.1` so the miner works on images without the OpenMP runtime installed.
 
 ### Nebhash performance and reliability
 

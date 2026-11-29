@@ -27,7 +27,8 @@ fi
 CUSTOM_LOG_BASEDIR="$(dirname "$CUSTOM_LOG_BASENAME")"
 mkdir -p "$CUSTOM_LOG_BASEDIR"
 
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/hive/lib"
+# Prefer the bundled libgomp.so.1 over any (possibly missing) system copy.
+export LD_LIBRARY_PATH="$here:/hive/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ./ccminer -b "127.0.0.1:$MINER_API_PORT" $(< "${CUSTOM_CONFIG_FILENAME:?CUSTOM_CONFIG_FILENAME is not set}") 2>&1 |
 	tee --append "${CUSTOM_LOG_BASENAME}.log"
