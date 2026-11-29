@@ -1,6 +1,6 @@
 # Releases
 
-## v1.4.0 (draft)
+## v1.4.0
 
 ### New mining algorithms
 
@@ -11,7 +11,8 @@
 ### Pool connections and HiveOS
 
 - Added TLS-encrypted Stratum via `stratum+ssl://` and `stratum+tcps://`. Pool reconnects preserve the original transport. Use `--cert` to supply a custom CA bundle.
-- Added HiveOS custom-miner integration for configuration, startup, and stats. After building, run `./hive/package.sh` to create the installable archive.
+- Added HiveOS custom-miner integration for configuration, startup, and stats. After building, run `./hive/package.sh` to create `ccminer-kudaraidee-linux-v1.4.0.tar.gz`.
+- The published archive has a single `ccminer-kudaraidee-linux/` root folder and `CUSTOM_NAME=ccminer-kudaraidee-linux`, matching what `custom-get` expects. Install it with `custom-get <URL>/ccminer-kudaraidee-linux-v1.4.0.tar.gz`, select **Custom → ccminer-kudaraidee-linux** in the Flight Sheet, and set `--neb-dataset=/hive/miners/custom/ccminer-kudaraidee-linux/neb-datasets.bin`.
 
 ### Nebhash performance and reliability
 
