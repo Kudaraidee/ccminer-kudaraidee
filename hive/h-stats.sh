@@ -24,7 +24,7 @@ raw_threads="$(echo "threads" | nc -w "$api_timeout" localhost "${MINER_API_PORT
 nc_rc=$?
 threads="$(printf '%s' "$raw_threads" | tr -d '\0')"
 if [[ $nc_rc -ne 0 || -z $threads ]]; then
-	echo -e "${YELLOW-}Failed to read ${CUSTOM_NAME:-ccminer-kudaraidee} stats from localhost:${MINER_API_PORT}${NOCOLOR-}"
+	echo -e "${YELLOW-}Failed to read ${CUSTOM_NAME:-ccminer-kudaraidee-linux} stats from localhost:${MINER_API_PORT}${NOCOLOR-}"
 	return 0 2>/dev/null || exit 0
 fi
 

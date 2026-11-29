@@ -220,7 +220,7 @@ HiveOS
 The `hive/` directory provides a HiveOS custom-miner integration: config
 generation, launch, stats and a packaging helper. Build with `./build.sh`, run
 `./hive/package.sh`, then install the resulting
-`ccminer-kudaraidee-1.4.0.tar.gz` as a custom miner. See
+`ccminer-kudaraidee-linux-v1.4.0.tar.gz` as a custom miner. See
 [hive/README.md](hive/README.md) for Flight Sheet fields, the Nebhash dataset
 option and the stats format.
 

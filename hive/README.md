@@ -3,6 +3,8 @@
 `hive/` contains the callbacks HiveOS expects from a custom miner. They use the
 stock custom-miner variables (`CUSTOM_URL`, `CUSTOM_ALGO`, `CUSTOM_TEMPLATE`,
 `CUSTOM_PASS`, `CUSTOM_USER_CONFIG`) and the binary/telnet API on port `4068`.
+The miner is registered as `ccminer-kudaraidee-linux`, matching the archive name
+and the single root folder inside it.
 
 ## Files
 
@@ -12,7 +14,7 @@ stock custom-miner variables (`CUSTOM_URL`, `CUSTOM_ALGO`, `CUSTOM_TEMPLATE`,
 | `h-config.sh` | Writes `CUSTOM_CONFIG_FILENAME` from the wallet/rig settings. |
 | `h-run.sh` | Starts `./ccminer -b 127.0.0.1:$MINER_API_PORT <config>`. |
 | `h-stats.sh` | Publishes `$khs` and `$stats` JSON for the HiveOS agent. |
-| `package.sh` | Creates `ccminer-kudaraidee-<version>.tar.gz` for installation. |
+| `package.sh` | Creates `ccminer-kudaraidee-linux-v<version>.tar.gz` for installation. |
 
 The `.sh` files are executable in git; HiveOS requires that.
 
@@ -25,15 +27,20 @@ On a machine with the CUDA 11.8 toolkit:
 ./hive/package.sh
 ```
 
-Copy `ccminer-kudaraidee-1.4.0.tar.gz` to the rig (for example with
+Copy `ccminer-kudaraidee-linux-v1.4.0.tar.gz` to the rig (for example with
 `hive-shell` or scp) and install it with:
 
 ```bash
-custom-get https://example.org/ccminer-kudaraidee-1.4.0.tar.gz
+custom-get https://example.org/ccminer-kudaraidee-linux-v1.4.0.tar.gz
 ```
 
+`custom-get` strips `-v1.4.0.tar.gz` from the filename and installs the single
+root folder as `/hive/miners/custom/ccminer-kudaraidee-linux`. Do not rename the
+archive or the root folder: a mismatch makes the agent report
+`No ccminer-kudaraidee-linux/h-manifest.conf`.
+
 Then select **Custom** as the miner in the Flight Sheet, choose
-`ccminer-kudaraidee` and fill in:
+`ccminer-kudaraidee-linux` and fill in:
 
 | Field | Value |
 | :-- | :-- |
@@ -47,7 +54,7 @@ Everything in **User config** is appended verbatim. For Nebhash the official
 dataset must be present on the rig:
 
 ```text
---neb-dataset=/hive/miners/custom/ccminer-kudaraidee/neb-datasets.bin
+--neb-dataset=/hive/miners/custom/ccminer-kudaraidee-linux/neb-datasets.bin
 ```
 
 Put `neb-datasets.bin` in the miner directory (or change the path above). The

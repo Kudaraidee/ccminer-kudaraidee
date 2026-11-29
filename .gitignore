@@ -2,6 +2,9 @@
 ccminer
 *.o
 
+# generated HiveOS custom-miner archives
+ccminer-kudaraidee*.tar.gz
+
 # out-of-tree Linux build dir (keeps the shared source tree clean; avoids the
 # ccminer/ dir name collision with the Windows MSBuild IntDir)
 build-linux/
