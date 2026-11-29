@@ -10,13 +10,13 @@ endif
 EXTRA_DIST		= autogen.sh README.md README.txt LICENSE.txt \
 			  ccminer-kudaraidee.sln ccminer-kudaraidee.vcxproj ccminer-kudaraidee.vcxproj.filters \
 			  ccminer-kudaraidee-cuda12.vcxproj \
-			  compat/gettimeofday.c compat/getopt/getopt_long.c
+			  compat/gettimeofday.c compat/getopt/getopt_long.c compat/glibc_compat.h compat/glibc_fmod_compat.s
 
 SUBDIRS = compat
 
 bin_PROGRAMS = ccminer
 
-ccminer_SOURCES	= compat/elist.h miner.h compat.h \
+ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  compat/inttypes.h compat/stdbool.h compat/unistd.h \
 			  compat/sys/time.h compat/getopt/getopt.h \
 			  algos/heavy/hefty1.c \
@@ -207,6 +207,8 @@ ccminer_LDADD    = @LIBCURL@ @JANSSON_LIBS@ @PTHREAD_LIBS@ @WS2_LIBS@ @CUDA_LIBS
 ccminer_CPPFLAGS = -DWITH_HEAVY_ALGO @LIBCURL_CPPFLAGS@ @OPENMP_CFLAGS@ $(CPPFLAGS) $(PTHREAD_FLAGS) -fno-strict-aliasing $(JANSSON_INCLUDES) $(DEF_INCLUDES) $(nvml_defs) -I$(top_srcdir)/algos/curvehash/secp256k1 \
 	-I$(top_srcdir)/algos/curvehash/secp256k1/include -I$(top_srcdir)/algos/bc3hash/ref -I$(top_srcdir)/algos/bc3hash/ref/include \
 	-I$(top_srcdir)/algos/xhash/vendor/xhash/include -I$(top_srcdir)/algos/xhash/vendor/xhash/lib/xhash
+# Avoid glibc 2.38-only __isoc23_* symbols so the binary runs on HiveOS (glibc 2.36).
+ccminer_CPPFLAGS += -include $(top_srcdir)/compat/glibc_compat.h
 
 if HAVE_OSX
 ccminer_CPPFLAGS += -I/usr/local/llvm/lib/clang/4.0.0/include
@@ -238,6 +240,8 @@ nvcc_FLAGS += $(JANSSON_INCLUDES) --ptxas-options="-v"
 # -a heavy / -a mjollnir: algos/heavy/ is complete and already in the sources below,
 # but heavy.cu compiles to a stub without this symbol.
 nvcc_FLAGS += -DWITH_HEAVY_ALGO
+# Host code compiled by nvcc needs the same glibc compatibility as g++ code.
+nvcc_FLAGS += -Xcompiler -include -Xcompiler $(top_srcdir)/compat/glibc_compat.h
 
 # Keep the build-machine path out of __FILE__ (and out of the shipped
 # binary): it otherwise lands in .rodata and survives strip.
