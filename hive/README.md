@@ -85,10 +85,13 @@ refused.
 
 `h-stats.sh` reads `summary` and `threads` from the binary API and emits:
 
-- `$khs` — total hashrate in kH/s, summed from per-GPU `KHS=`
-- `$stats` — JSON with `hs`, `hs_units: "khs"`, `temp`, `fan`, `uptime`,
-  `ar: [accepted, rejected]`, `bus_numbers`, `algo` and `ver`
+- `$khs` — total hashrate in kH/s, summed from per-GPU `KHS=` (falls back to
+  the summary's total `KHS` when per-GPU data is missing)
+- `$stats` — JSON with `hs`, `khs`, `hs_units: "khs"`, `total_khs`, `temp`,
+  `fan`, `uptime`, `ar: [accepted, rejected]`, `bus_numbers`, `algo` and `ver`
 
+The API is queried on `127.0.0.1` first and then `localhost`, because some
+HiveOS images resolve `localhost` to IPv6 while ccminer binds only IPv4.
 A GPU reporting `TEMP=0.0` is treated as not mining and contributes `0` to
 `$khs`. If the API cannot be reached, `$khs` is `0` and `$stats` is an empty
 but valid JSON object, so the agent keeps reporting instead of breaking.

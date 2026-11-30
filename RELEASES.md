@@ -16,6 +16,7 @@
 - When reinstalling the same version after an archive correction, use `custom-get <URL> -f`: HiveOS caches the tarball in `/hive/miners/custom/downloads/` and otherwise reuses the old copy.
 - The HiveOS archive bundles a compatible `libgomp.so.1` so the miner works on images without the OpenMP runtime installed.
 - The binary is built to require only glibc 2.34 and older symbol versions, so it runs on HiveOS images with glibc 2.36 (no `GLIBC_2.38` requirement).
+- HiveOS stats now query the API on `127.0.0.1` before `localhost`, emit both `hs`/`khs` arrays plus `total_khs`, and fall back to the summary hashrate, so the dashboard shows hashrate on images where `localhost` resolves to IPv6.
 
 ### Nebhash performance and reliability
 
