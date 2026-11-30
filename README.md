@@ -242,7 +242,8 @@ Nebhash
 `-a nebhash` mines NEB's `neb-pool/1` protocol (KEP1 convolutional model scan).
 The dataset file is consensus-pinned: download `neb-datasets.bin` from the NEB
 release page (verify it with `SHA256SUMS`), place it next to the binary or pass
-`--neb-dataset=/path/to/neb-datasets.bin`. The miner compares the
+`--neb-dataset=/path/to/neb-datasets.bin`. The HiveOS release archive already
+bundles the official dataset, so no extra option is needed there. The miner compares the
 pool's `dataset_hash` with the local file at subscribe time and refuses to mine
 on a mismatch. It accepts `mining.set_target`, `mining.set_model` and the
 object-form `mining.notify`, and re-checks GPU hits against the portable C

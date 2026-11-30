@@ -55,9 +55,8 @@ custom-get https://example.org/ccminer-kudaraidee-linux-v1.4.0.tar.gz -f
 
 Without `-f` the old cached file is reused and the extracted folder names in
 the error message still show `ccminer-kudaraidee/`. Check the cached archive
-with `sha256sum /hive/miners/custom/downloads/ccminer-kudaraidee-linux-v1.4.0.tar.gz`;
-the corrected package is
-`e47816555a6e839abff30dc273bdf7b34642c7ed3c802397e056ba77f963bdb2`.
+with `sha256sum /hive/miners/custom/downloads/ccminer-kudaraidee-linux-v1.4.0.tar.gz`
+and compare it with the digest on the GitHub release page.
 
 Then select **Custom** as the miner in the Flight Sheet, choose
 `ccminer-kudaraidee-linux` and fill in:
@@ -70,16 +69,15 @@ Then select **Custom** as the miner in the Flight Sheet, choose
 | Wallet | Template passed to `-u`, e.g. `wallet.worker` |
 | Password | Passed to `-p`, e.g. `c=NEB` or `x=password` |
 
-Everything in **User config** is appended verbatim. For Nebhash the official
-dataset must be present on the rig:
+Everything in **User config** is appended verbatim. The archive includes the
+official consensus-pinned `neb-datasets.bin` (SHA256
+`57e22a4b8aacecb2ebae62f76307ddccb04198ed5c4ba15c1dee90ca7a7c2174`) from
+ForgeMiner v2.1.2, so Nebhash works with no extra option: `h-run.sh` starts the
+miner in its own directory and ccminer uses `neb-datasets.bin` by default.
 
-```text
---neb-dataset=/hive/miners/custom/ccminer-kudaraidee-linux/neb-datasets.bin
-```
-
-Put `neb-datasets.bin` in the miner directory (or change the path above). The
-pool's `dataset_hash` is checked at subscribe time; a mismatched file is
-refused.
+You only need `--neb-dataset=PATH` if you replace the bundled file or keep it
+somewhere else. The pool's `dataset_hash` is checked at subscribe time; a
+mismatched file is refused.
 
 ## Stats
 

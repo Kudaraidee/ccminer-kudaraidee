@@ -4,6 +4,7 @@ ccminer
 
 # generated HiveOS custom-miner archives
 ccminer-kudaraidee*.tar.gz
+hive/neb-datasets.bin
 
 # cached runtime fetched by hive/package.sh
 hive/libgomp.so.1
