@@ -7,6 +7,7 @@
 - **Nebhash (NEB)** with CUDA mining, support for the `neb-pool/1` Stratum protocol, and CPU verification of GPU hits before submission. Use `-a nebhash` and place `neb-datasets.bin` next to the miner or pass `--neb-dataset=PATH`.
 - **XHash (Parallax)** with CUDA mining and automatic search-kernel tuning per GPU. Use `-a xhash`.
 - **GhostRider, Equihash 144,5, WhirlpoolX2 (CapStash), Argon2d500 (Dynamic), and Argon2d4096 (Argentum and Myriad).**
+- `progpow-telestai` is accepted as an alias for `meraki` (Telestai), so flight sheets using that pool algo name work without changing anything else.
 
 ### Pool connections and HiveOS
 

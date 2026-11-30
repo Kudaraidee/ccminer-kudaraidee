@@ -342,6 +342,7 @@ Options:\n\
 			lyra2z330	Lyra2Z330\n\
 			meowpow		MeowPow (Meowcoin)\n\
 			meraki		Meraki (Telestai)\n\
+			progpow-telestai	Meraki (Telestai, alias of meraki)\n\
 			mike		Mike (VKAX, FortuneBlock)\n"
 #ifdef WITH_HEAVY_ALGO
 "			mjollnir	Mjollnircoin (Hefty)\n"

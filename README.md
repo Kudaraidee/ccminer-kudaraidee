@@ -98,7 +98,7 @@ Select with `-a <name>`. Common aliases are shown in parentheses.
 | `lyra2z` | Lyra2Z (ZeroCoin) |
 | `lyra2z330` | Lyra2Z330 |
 | `meowpow` | MeowPow (Meowcoin) |
-| `meraki` | Meraki (Telestai) |
+| `meraki` (`progpow-telestai`) | Meraki (Telestai) |
 | `mike` | Mike (VKAX, FortuneBlock) |
 | `minotaurx` | MinotaurX (Avian, Pulsar): yespower 1.0 r=8 behind an x16 walk |
 | `mjollnir` | Mjollnir (Hefty hash) |

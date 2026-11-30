@@ -323,6 +323,8 @@ static inline int algo_to_int(char* arg)
 			i = ALGO_HOOHASH;
 		else if (!strcasecmp("neb", arg))
 			i = ALGO_NEBHASH;
+		else if (!strcasecmp("progpow-telestai", arg))
+			i = ALGO_MERAKI;
 		else if (!strcasecmp("verushash", arg))
 			i = ALGO_VERUS;
 		else if (!strcasecmp("pepepow", arg))

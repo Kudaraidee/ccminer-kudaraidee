@@ -83,7 +83,7 @@ its command line interface and options.
                           lyra2z              Lyra2Z (ZeroCoin)
                           lyra2z330           Lyra2Z330
                           meowpow             MeowPow (Meowcoin)
-                          meraki              Meraki (Telestai)
+                          meraki              Meraki (Telestai) [alias: progpow-telestai]
                           mike                Mike (VKAX, FortuneBlock)
                           minotaurx           MinotaurX (Avian, Pulsar)
                           mjollnir            Mjollnir (Hefty hash)
