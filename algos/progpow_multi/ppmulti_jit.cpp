@@ -233,12 +233,25 @@ std::string gen_device_entry(const pp_params& p)
     s << "        #pragma unroll\n";
     s << "        for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
     s << "        uint32_t dt[8];\n";
-    s << "        #pragma unroll\n";
-    s << "        for (int i = 0; i < 8; ++i) dt[i] = FNV_OFFSET_BASIS;\n";
-    s << "        for (int i = 0; i < PROGPOW_LANES; i += 8)\n";
-    s << "            #pragma unroll\n";
-    s << "            for (int j = 0; j < 8; ++j)\n";
-    s << "                FNV1A(dt[j], __shfl_sync(0xFFFFFFFFu, digest_lane, i + j, PROGPOW_LANES));\n\n";
+    if (zano)
+    {
+        // Lanes 0..7 each fold their own digest with the digest from lane + 8.
+        // Gather those eight words after the fold, keeping the FNV order intact.
+        s << "        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, digest_lane, 8, PROGPOW_LANES);\n"
+          << "        const uint32_t folded = fnv1a_d(fnv1a_d(FNV_OFFSET_BASIS, digest_lane), other);\n"
+          << "        #pragma unroll\n"
+          << "        for (int j = 0; j < 8; ++j)\n"
+          << "            dt[j] = __shfl_sync(0xFFFFFFFFu, folded, j, PROGPOW_LANES);\n\n";
+    }
+    else
+    {
+        s << "        #pragma unroll\n";
+        s << "        for (int i = 0; i < 8; ++i) dt[i] = FNV_OFFSET_BASIS;\n";
+        s << "        for (int i = 0; i < PROGPOW_LANES; i += 8)\n";
+        s << "            #pragma unroll\n";
+        s << "            for (int j = 0; j < 8; ++j)\n";
+        s << "                FNV1A(dt[j], __shfl_sync(0xFFFFFFFFu, digest_lane, i + j, PROGPOW_LANES));\n\n";
+    }
     s << "        if (h == lane_id)\n";
     s << "            #pragma unroll\n";
     s << "            for (int i = 0; i < 8; ++i) digest[i] = dt[i];\n";
