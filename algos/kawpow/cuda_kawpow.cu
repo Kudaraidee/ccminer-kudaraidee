@@ -135,7 +135,7 @@ __device__ __forceinline__ uint32_t fnv1(uint32_t u, uint32_t v)
 // (64-byte) nodes. Mirrors ethash::calculate_dataset_item_512(index).
 extern "C" __global__ void kawpow_gpu_calculate_dag_item(
     uint32_t start, const uint32_t* __restrict__ g_light, uint32_t* __restrict__ g_dag,
-    uint32_t dag_nodes, uint32_t light_nodes)
+    uint32_t dag_nodes, uint32_t light_nodes, uint32_t parents)
 {
     const uint32_t node_index = start + blockIdx.x * blockDim.x + threadIdx.x;
     if (node_index >= dag_nodes)
@@ -151,9 +151,9 @@ extern "C" __global__ void kawpow_gpu_calculate_dag_item(
     uint64_t* mix64 = reinterpret_cast<uint64_t*>(mix);
     sha3_512_64(mix64, mix64);
 
-    // 512 parent mixes.
+    // Parent count depends on the PoW variant.
     #pragma unroll 1
-    for (uint32_t j = 0; j < 512; ++j)
+    for (uint32_t j = 0; j < parents; ++j)
     {
         const uint32_t t = fnv1(node_index ^ j, mix[j % 16]);
         const uint32_t parent = t % light_nodes;
@@ -173,7 +173,7 @@ extern "C" __global__ void kawpow_gpu_calculate_dag_item(
 // Host launcher: fill the whole DAG (dag_nodes 64-byte nodes) in chunks. Blocks
 // until done. Returns the last CUDA error.
 extern "C" cudaError_t kawpow_generate_dag_cpu(
-    const uint32_t* d_light, uint32_t* d_dag, uint32_t dag_nodes, uint32_t light_nodes)
+    const uint32_t* d_light, uint32_t* d_dag, uint32_t dag_nodes, uint32_t light_nodes, uint32_t parents)
 {
     const int tpb = 256;
     const uint32_t chunk = tpb * 4096u;  // ~1M nodes per launch
@@ -181,7 +181,7 @@ extern "C" cudaError_t kawpow_generate_dag_cpu(
     {
         const uint32_t n = (dag_nodes - base < chunk) ? (dag_nodes - base) : chunk;
         const uint32_t grid = (n + tpb - 1) / tpb;
-        kawpow_gpu_calculate_dag_item<<<grid, tpb>>>(base, d_light, d_dag, dag_nodes, light_nodes);
+        kawpow_gpu_calculate_dag_item<<<grid, tpb>>>(base, d_light, d_dag, dag_nodes, light_nodes, parents);
     }
     cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) e = cudaDeviceSynchronize();

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// ccminer bridge for the ProgPoW variants MeowPow / EvrProgPow / FiroPoW. One
-// shared scan routine (ppmulti_scan) drives the core with a per-variant
-// pp_params; the three scanhash_* / free_* entry points ccminer dispatches to
-// are thin wrappers. All three share the KawPoW stratum wire format, so they
-// reuse work->kawpow_* (see util.cpp kawpow_stratum_notify + ccminer.cpp). Only
-// one algo is active per process, so a single per-GPU state set is sufficient.
+// ccminer bridge for the parameterized ProgPoW variants. The shared scan
+// routine uses the header, target and nonce fields carried in work->kawpow_*.
+// One algorithm is active per process, so variants share per-GPU state.
 //
 // Core/JIT headers (which pull C++ STL) precede miner.h, which macroizes `bool`
 // via compat/stdbool.h (codebase convention; see algos/kawpow/kawpow.cpp).
@@ -17,6 +14,7 @@
 #include "miner.h"
 #include "cuda/helper.cuh"
 
+#include <openssl/rand.h>
 #include <string.h>
 
 // ---- Per-variant parameters -------------------------------------------------
@@ -87,6 +85,21 @@ static const pp_params PP_MERAKI = {
     /*dag_full_off */ 0,     // Telestai: standard full_dataset_init_size (1<<30)
 };
 
+static const pp_params PP_PROGPOWZ = {
+    /*epoch_length */ 30000,
+    /*period_length*/ 50,
+    /*num_regs     */ 32,
+    /*cnt_cache    */ 12,
+    /*cnt_math     */ 20,
+    /*cnt_dag      */ 64,
+    /*seal_mode    */ PP_SEAL_ZANO,
+    /*seed_words   */ { 0 },
+    /*name         */ "progpowz",
+    /*dagchange    */ 0,
+    /*dag_epoch_mul*/ 1,
+    /*dag_full_off */ 0,
+};
+
 // ---- Shared per-GPU state (one algo active per process) ---------------------
 
 static void*    s_core[MAX_GPUS]       = { 0 };
@@ -101,6 +114,7 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
 {
     (void)max_nonce;
     const int dev_id = device_map[thr_id];
+    const bool zano = pp->seal_mode == PP_SEAL_ZANO;
 
     // --benchmark: synthesize a deterministic job so the kernel can run.
     if (opt_benchmark && !work->is_kawpow) {
@@ -163,12 +177,26 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     for (int i = 0; i < 32; i++) { sig ^= work->kawpow_target[i]; sig *= 16777619u; }
     sig ^= work->height; sig *= 16777619u;
     if (!s_sig_set[thr_id] || sig != s_sig[thr_id]) {
-        s_sig[thr_id] = sig; s_sig_set[thr_id] = true;
-        s_cursor[thr_id] = (uint64_t)thr_id << 44;  // disjoint 48-bit sub-ranges
+        if (zano) {
+            // EthProxy leaves the whole nonce to the miner. Randomize each
+            // worker's starting point and reserve the top nibble for the GPU.
+            uint64_t random_nonce;
+            if (RAND_bytes(reinterpret_cast<unsigned char*>(&random_nonce), sizeof(random_nonce)) != 1) {
+                gpulog(LOG_ERR, thr_id, "ProgPoWZ: could not initialize nonce");
+                *hashes_done = 0;
+                return 0;
+            }
+            s_cursor[thr_id] = random_nonce & 0x07ffffffffffffffULL;
+        } else {
+            s_cursor[thr_id] = (uint64_t)thr_id << 44;
+        }
+        s_sig[thr_id] = sig;
+        s_sig_set[thr_id] = true;
     }
 
-    const uint64_t lo = s_cursor[thr_id] & 0xffffffffffffULL;
-    const uint64_t start_nonce = ((uint64_t)work->kawpow_prefix << 48) | lo;
+    const uint64_t start_nonce = zano
+        ? ((uint64_t)thr_id << 60) | (s_cursor[thr_id] & 0x0fffffffffffffffULL)
+        : ((uint64_t)work->kawpow_prefix << 48) | (s_cursor[thr_id] & 0xffffffffffffULL);
 
     uint64_t found_nonce = 0;
     unsigned char mix[32], final[32];
@@ -217,6 +245,9 @@ extern "C" int scanhash_evrprogpow(int thr_id, struct work* work, uint32_t max_n
 
 extern "C" int scanhash_firopow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long* hashes_done)
 { return ppmulti_scan(&PP_FIROPOW, thr_id, work, max_nonce, hashes_done); }
+
+extern "C" int scanhash_progpowz(int thr_id, struct work* work, uint32_t max_nonce, unsigned long* hashes_done)
+{ return ppmulti_scan(&PP_PROGPOWZ, thr_id, work, max_nonce, hashes_done); }
 
 extern "C" int scanhash_meraki(int thr_id, struct work* work, uint32_t max_nonce, unsigned long* hashes_done)
 { return ppmulti_scan(&PP_MERAKI, thr_id, work, max_nonce, hashes_done); }

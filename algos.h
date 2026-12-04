@@ -128,6 +128,7 @@ enum sha_algos {
 	ALGO_PEARLHASH,
 	ALGO_NEBHASH,
 	ALGO_XHASH,
+	ALGO_PROGPOWZ,
 	ALGO_AUTO,
 	ALGO_COUNT
 };
@@ -143,7 +144,8 @@ extern volatile enum sha_algos opt_algo;
 static inline int is_progpow_algo(int a)
 {
 	return a == ALGO_KAWPOW || a == ALGO_MEOWPOW || a == ALGO_EVRPROGPOW ||
-	       a == ALGO_FIROPOW || a == ALGO_MERAKI || a == ALGO_XHASH;
+	       a == ALGO_FIROPOW || a == ALGO_MERAKI || a == ALGO_XHASH ||
+	       a == ALGO_PROGPOWZ;
 }
 
 static const char *algo_names[] = {
@@ -276,6 +278,7 @@ static const char *algo_names[] = {
 	"pearlhash",
 	"nebhash",
 	"xhash",
+	"progpowz",
 	"auto", /* reserved for multi algo */
 	""
 };

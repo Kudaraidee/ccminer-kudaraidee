@@ -1416,7 +1416,7 @@ bool stratum_subscribe(struct stratum_ctx *sctx)
 	json_error_t err;
 	bool ret = false, retry = false;
 
-	if (sctx->rpc2) return true;
+	if (sctx->rpc2 || opt_algo == ALGO_PROGPOWZ) return true;
 	/* Pearl pools have no subscribe step (it answers error 20); authorize opens the session */
 	if (opt_algo == ALGO_PEARLHASH) return true;
 	if (opt_algo == ALGO_NEBHASH) {
@@ -1540,6 +1540,12 @@ out:
 
 extern bool opt_extranonce;
 
+bool progpowz_stratum_get_work(struct stratum_ctx *sctx)
+{
+	char request[] = "{\"id\":3,\"method\":\"eth_getWork\",\"params\":[]}";
+	return stratum_send_line(sctx, request);
+}
+
 bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *pass)
 {
 	json_t *val = NULL, *res_val, *err_val;
@@ -1550,7 +1556,20 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
 	if (sctx->rpc2)
 		return rpc2_stratum_authorize(sctx, user, pass);
 
-	if (opt_algo == ALGO_PEARLHASH) {
+	if (opt_algo == ALGO_PROGPOWZ) {
+		const char *worker = strchr(user, '.');
+		const size_t wallet_len = worker ? (size_t)(worker - user) : strlen(user);
+		json_t *request = json_pack("{s:i,s:s,s:[s#,s]}", "id", 2,
+			"method", "eth_submitLogin", "params", user, (int)wallet_len, pass);
+		if (!request)
+			return false;
+		if (worker && worker[1])
+			json_object_set_new(request, "worker", json_string(worker + 1));
+		s = json_dumps(request, JSON_COMPACT);
+		json_decref(request);
+		if (!s)
+			return false;
+	} else if (opt_algo == ALGO_PEARLHASH) {
 		/* named params; the pool splits "wallet.worker" itself */
 		const char *ua = opt_user_agent ? opt_user_agent : USER_AGENT;
 		s = (char*)malloc(128 + strlen(user) + strlen(pass) + strlen(ua));
@@ -1588,12 +1607,17 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
 	err_val = json_object_get(val, "error");
 
 	if (!res_val || json_is_false(res_val) ||
+	    (opt_algo == ALGO_PROGPOWZ && !json_is_true(res_val)) ||
 	    (err_val && !json_is_null(err_val)))  {
 		applog(LOG_ERR, "Stratum authentication failed");
 		goto out;
 	}
 
 	sctx->tm_connected = time(NULL);
+	if (opt_algo == ALGO_PROGPOWZ) {
+		ret = progpowz_stratum_get_work(sctx);
+		goto out;
+	}
 	ret = true;
 
 	/* Pearl jobs carry no extranonce */
@@ -1736,6 +1760,73 @@ static bool sha256dv_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 		sctx->job.height = (uint32_t) json_integer_value(j_height);
 	sctx->job.diff = sctx->next_diff;
 
+	pthread_mutex_unlock(&stratum_work_lock);
+
+	return true;
+}
+
+// Zano EthProxy work: [header hash, epoch seed, target, height].
+static bool progpowz_stratum_work(struct stratum_ctx *sctx, json_t *params, size_t offset)
+{
+	const char *header = json_string_value(json_array_get(params, offset + 0));
+	const char *seed = json_string_value(json_array_get(params, offset + 1));
+	const char *target = json_string_value(json_array_get(params, offset + 2));
+	json_t *height_value = json_array_get(params, offset + 3);
+	if (!header || !seed || !target)
+		return false;
+
+	if (!strncmp(header, "0x", 2)) header += 2;
+	if (!strncmp(seed, "0x", 2)) seed += 2;
+	if (!strncmp(target, "0x", 2)) target += 2;
+	const char hex_digits[] = "0123456789abcdefABCDEF";
+	const size_t target_len = strlen(target);
+	if (strlen(header) != 64 || strspn(header, hex_digits) != 64 ||
+	    strlen(seed) != 64 || strspn(seed, hex_digits) != 64 ||
+	    !target_len || target_len > 64 || strspn(target, hex_digits) != target_len)
+		return false;
+
+	json_int_t height = -1;
+	if (json_is_integer(height_value))
+		height = json_integer_value(height_value);
+	else if (const char *height_text = json_string_value(height_value)) {
+		const bool hex = !strncmp(height_text, "0x", 2);
+		const char *digits = hex ? height_text + 2 : height_text;
+		if (!*digits || digits[strspn(digits, hex ? hex_digits : "0123456789")])
+			return false;
+		const unsigned long value = strtoul(digits, NULL, hex ? 16 : 10);
+		if (value > INT32_MAX)
+			return false;
+		height = value;
+	}
+	if (height < 0 || height > INT32_MAX)
+		return false;
+
+	char padded_target[65];
+	memset(padded_target, '0', 64 - target_len);
+	memcpy(padded_target + 64 - target_len, target, target_len + 1);
+
+	unsigned char header_bin[32], seed_bin[32], target_bin[32];
+	if (!hex2bin(header_bin, header, 32) || !hex2bin(seed_bin, seed, 32) ||
+	    !hex2bin(target_bin, padded_target, 32))
+		return false;
+
+	char *job_id = strdup(header);
+	if (!job_id)
+		return false;
+	pthread_mutex_lock(&stratum_work_lock);
+	free(sctx->job.job_id);
+	sctx->job.job_id = job_id;
+	memcpy(sctx->job.kawpow_header, header_bin, 32);
+	memcpy(sctx->job.kawpow_seed, seed_bin, 32);
+	memcpy(sctx->job.kawpow_target, target_bin, 32);
+	memset(sctx->job.nbits, 0, sizeof(sctx->job.nbits));
+	sctx->job.kawpow_prefix = 0;
+	sctx->job.xhash_prefix = 0;
+	sctx->job.xhash_prefix_len = 0;
+	sctx->job.is_kawpow = true;
+	sctx->job.clean = true;
+	sctx->job.height = (uint32_t)height;
+	sctx->job.diff = kawpow_target_to_diff(target_bin);
 	pthread_mutex_unlock(&stratum_work_lock);
 
 	return true;
@@ -2757,10 +2848,22 @@ bool stratum_handle_method(struct stratum_ctx *sctx, const char *s)
 		goto out;
 	}
 
+	id = json_object_get(val, "id");
 	method = json_string_value(json_object_get(val, "method"));
+	if (opt_algo == ALGO_PROGPOWZ) {
+		json_t *result = json_object_get(val, "result");
+		if ((!method && json_is_array(result)) || (method && !strcasecmp(method, "mining.notify"))) {
+			params = json_is_array(result) ? result : json_object_get(val, "params");
+			// mining.notify params include a leading job ID; EthProxy results do not.
+			const size_t offset = !json_is_array(result) && json_array_size(params) == 5 ? 1 : 0;
+			if (!progpowz_stratum_work(sctx, params, offset))
+				applog(LOG_WARNING, "ProgPoWZ: invalid EthProxy job (expected header, seed, target and height)");
+			ret = true;
+			goto out;
+		}
+	}
 	if (!method)
 		goto out;
-	id = json_object_get(val, "id");
 	params = json_object_get(val, "params");
 
 	if (!strcasecmp(method, "mining.notify")) {

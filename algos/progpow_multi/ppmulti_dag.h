@@ -22,7 +22,7 @@ public:
     // and seeded with seed_epoch; the full dataset (DAG) is sized for full_epoch
     // (see ppmulti_epoch.h for the per-variant epochs). Returns true on success;
     // sets *regenerated to whether a (re)build happened this call (optional).
-    bool ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated = nullptr);
+    bool ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated = nullptr, bool zano = false);
 
     void release();
 

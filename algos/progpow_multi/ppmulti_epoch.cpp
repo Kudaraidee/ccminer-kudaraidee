@@ -27,7 +27,7 @@ void pp_dag_epochs(const pp_params& p, int epoch,
     *full_epoch  = scaled + p.dag_full_epoch_offset;  // Evr/Firo/SCC bump full only
 }
 
-ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, int full_epoch)
+ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, int full_epoch, bool zano)
 {
     using namespace ethash;
 
@@ -60,9 +60,10 @@ ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, 
         nullptr,
     };
 
+    const auto lookup = zano ? calculate_dataset_item_2048_zano : calculate_dataset_item_2048;
     auto* full_dataset_2048 = reinterpret_cast<hash2048*>(l1_cache);
     for (uint32_t i = 0; i < l1_size / sizeof(hash2048); ++i)
-        full_dataset_2048[i] = ethash::calculate_dataset_item_2048(*context, i);
+        full_dataset_2048[i] = lookup(*context, i);
 
     return context;
 }

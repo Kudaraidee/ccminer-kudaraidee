@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// ProgPoW variant parameters (MeowPow / EvrProgPow / FiroPoW).
-//
-// All four are ProgPoW-over-ethash variants that differ from the shipped KawPoW
-// port (algos/kawpow/) only in a handful of constants and the keccak seal. This
-// module reuses KawPoW's ethash library (DAG generation, keccak, epoch_context)
-// and its GPU DAG-gen kernel verbatim (compiled once, linked, no second copy),
-// and parameterizes the per-variant deltas through this POD struct.
+// ProgPoW variant parameters shared by CPU verification and the CUDA JIT.
+// The variants reuse KawPoW's Ethash cache and GPU DAG generator.
 //
 // POD only -- no STL, no bool -- so it is safe to include both in the ethash /
 // C++-STL core AND in the ccminer bridge translation unit (which pulls miner.h,
@@ -19,6 +14,8 @@
 #define PP_SEAL_SEEDWORDS 0  // inject 15 branded words (KawPoW/MeowPow/EvrProgPow)
 #define PP_SEAL_VANILLA   1  // original ProgPoW 0.9.x padding (FiroPoW)
 
+#define PP_SEAL_ZANO      2  // ProgPoW 0.9.2, unpadded Keccak and 64-bit seed
+
 typedef struct pp_params
 {
     int      epoch_length;    // ethash blocks per DAG epoch: epoch = height / epoch_length
@@ -27,7 +24,7 @@ typedef struct pp_params
     int      cnt_cache;       // random cache accesses per loop
     int      cnt_math;        // random math operations per loop
     int      cnt_dag;         // DAG accesses == ProgPoW main-loop iterations (standard 64; Meraki 32)
-    int      seal_mode;       // PP_SEAL_SEEDWORDS or PP_SEAL_VANILLA
+    int      seal_mode;       // PP_SEAL_*
     uint32_t seed_words[15];  // keccak seed words, used only when seal_mode == SEEDWORDS
     const char* name;         // short algo name (for logs)
     // --- Non-standard DAG sizing ---------------------------------------------

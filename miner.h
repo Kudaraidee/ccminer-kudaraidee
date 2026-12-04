@@ -400,6 +400,7 @@ extern int scanhash_evrprogpow(int thr_id, struct work* work, uint32_t max_nonce
 extern void free_evrprogpow(int thr_id);
 extern int scanhash_firopow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_firopow(int thr_id);
+extern int scanhash_progpowz(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern int scanhash_meraki(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_meraki(int thr_id);
 extern int scanhash_verthash(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
@@ -1064,6 +1065,7 @@ void stratum_disconnect(struct stratum_ctx *sctx);
 void stratum_disconnect_intentional(struct stratum_ctx *sctx);
 bool stratum_subscribe(struct stratum_ctx *sctx);
 bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *pass);
+bool progpowz_stratum_get_work(struct stratum_ctx *sctx);
 bool stratum_handle_method(struct stratum_ctx *sctx, const char *s);
 void stratum_block_accepted(struct stratum_ctx *sctx, const char *job_id,
                             const char *nonce, const char *blockhash);

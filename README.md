@@ -99,6 +99,7 @@ Select with `-a <name>`. Common aliases are shown in parentheses.
 | `lyra2z330` | Lyra2Z330 |
 | `meowpow` | MeowPow (Meowcoin) |
 | `meraki` (`progpow-telestai`) | Meraki (Telestai) |
+| `progpowz` | ProgPoWZ (Zano, EthProxy with block height) |
 | `mike` | Mike (VKAX, FortuneBlock) |
 | `minotaurx` | MinotaurX (Avian, Pulsar): yespower 1.0 r=8 behind an x16 walk |
 | `mjollnir` | Mjollnir (Hefty hash) |
@@ -238,6 +239,17 @@ certificate and hostname verification for Stratum TLS and HTTPS mining RPC.
 The server identity is unchecked in this mode.
 libcurl 7.18.2 or newer is required (for
 `curl_easy_send()`/`curl_easy_recv()`).
+
+ProgPoWZ (Zano)
+---------------
+
+Use the TCP EthProxy endpoint of a Zano pool or a Zano node's mining server.
+Jobs must include a block height so the miner can select the correct ProgPoWZ
+program.
+
+```sh
+./ccminer -a progpowz -o stratum+tcp://POOL_HOST:PORT -u ZANO_WALLET.WORKER -p x
+```
 
 Nebhash
 -------

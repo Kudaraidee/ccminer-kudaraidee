@@ -343,6 +343,7 @@ Options:\n\
 			lyra2z330	Lyra2Z330\n\
 			meowpow		MeowPow (Meowcoin)\n\
 			meraki		Meraki (Telestai)\n\
+			progpowz	ProgPoWZ (Zano)\n\
 			progpow-telestai	Meraki (Telestai, alias of meraki)\n\
 			mike		Mike (VKAX, FortuneBlock)\n"
 #ifdef WITH_HEAVY_ALGO
@@ -1288,7 +1289,11 @@ static bool submit_upstream_work(CURL *curl, struct work *work)
 			char *mixstr   = bin2hex(work->kawpow_mix, 32);
 			stratum.sharediff = work->sharediff[idnonce];
 			submit_id_remember(sub_id, stratum.sharediff);
-			snprintf(s, sizeof(s), "{\"method\": \"mining.submit\", \"params\": ["
+			if (opt_algo == ALGO_PROGPOWZ)
+				snprintf(s, sizeof(s), "{\"method\":\"eth_submitWork\",\"params\":["
+					"\"0x%s\",\"0x%s\",\"0x%s\"],\"id\":%u}", noncestr, hhstr, mixstr, sub_id);
+			else
+				snprintf(s, sizeof(s), "{\"method\": \"mining.submit\", \"params\": ["
 				"\"%s\", \"%s\", \"0x%s\", \"0x%s\", \"0x%s\"], \"id\":%u}",
 				pool->user, work->job_id + 8, noncestr, hhstr, mixstr,
 				sub_id);
@@ -2137,6 +2142,7 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 		case ALGO_EVRPROGPOW:
 		case ALGO_FIROPOW:
 		case ALGO_MERAKI:
+		case ALGO_PROGPOWZ:
 		case ALGO_XHASH:
 			// getwork over stratum / pool-supplied midstate, no merkle to generate
 			break;
@@ -2332,7 +2338,9 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 	}
 
 header_done:
-	if (opt_algo != ALGO_NEBHASH && (opt_showdiff || opt_max_diff > 0.))
+	if (opt_algo == ALGO_PROGPOWZ)
+		net_diff = 0.0; // EthProxy supplies a share target, with no network nBits.
+	else if (opt_algo != ALGO_NEBHASH && (opt_showdiff || opt_max_diff > 0.))
 		calc_network_diff(work);
 
 	switch (opt_algo) {
@@ -2459,6 +2467,7 @@ header_done:
 		case ALGO_EVRPROGPOW:
 		case ALGO_FIROPOW:
 		case ALGO_MERAKI:
+		case ALGO_PROGPOWZ:
 		case ALGO_XHASH:
 			// Pool sends the 256-bit share target directly (MSB-first bytes);
 			// mirror it into work->target (LE words, target[7] = MSW). scanhash
@@ -2777,14 +2786,15 @@ static void *miner_thread(void *userdata)
 			}
 		}
 
-		else if (opt_algo == ALGO_XHASH &&
+		else if ((opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ) &&
 		         (strcmp(work.job_id, g_work.job_id) || !work.is_kawpow ||
+		          work.height != g_work.height ||
 		          memcmp(work.kawpow_header, g_work.kawpow_header, 32) ||
 		          memcmp(work.kawpow_seed, g_work.kawpow_seed, 32) ||
 		          memcmp(work.kawpow_target, g_work.kawpow_target, 32) ||
 		          work.xhash_prefix != g_work.xhash_prefix ||
 		          work.xhash_prefix_len != g_work.xhash_prefix_len)) {
-			// XHash jobs carry no data[] words, so the generic header compare
+			// These jobs carry no data[] words, so the generic header compare
 			// would never adopt g_work and scanhash would see an empty job.
 			const uint32_t pos = nonceptr[0];
 			memcpy(&work, &g_work, sizeof(struct work));
@@ -2902,14 +2912,14 @@ static void *miner_thread(void *userdata)
 		else if (opt_algo == ALGO_DECRED) nodata_check_oft = 4; // testnet ver is 0
 		else if (opt_algo == ALGO_SHA256D || opt_algo == ALGO_SHA256T || opt_algo == ALGO_SHA256CSM || opt_algo == ALGO_SHA512256D)
 			nodata_check_oft = 17; // ntime; zpool sha256 jobs carry block version 0
-		else if (opt_algo == ALGO_XHASH)
+		else if (opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ)
 			nodata_check_oft = 0;  // unused: XHash jobs live in kawpow_* fields
 		else if (is_progpow_algo(opt_algo))
 			nodata_check_oft = 18; // nbits; ProgPoW jobs carry no header/version word
 		else nodata_check_oft = 0;
-		// XHash has no data[] words at all; gating it on one would stall every job.
-		if (opt_algo != ALGO_XHASH && have_stratum &&
-		    work.data[nodata_check_oft] == 0 && !opt_benchmark) {
+		const bool job_ready = opt_algo == ALGO_XHASH ||
+			(opt_algo == ALGO_PROGPOWZ ? work.is_kawpow : work.data[nodata_check_oft] != 0);
+		if (have_stratum && !job_ready && !opt_benchmark) {
 			sleep(1);
 			if (!thr_id) pools[cur_pooln].wait_time += 1;
 			gpulog(LOG_DEBUG, thr_id, "no data");
@@ -3409,6 +3419,9 @@ static void *miner_thread(void *userdata)
 			break;
 		case ALGO_FIROPOW:
 			rc = scanhash_firopow(thr_id, &work, max_nonce, &hashes_done);
+			break;
+		case ALGO_PROGPOWZ:
+			rc = scanhash_progpowz(thr_id, &work, max_nonce, &hashes_done);
 			break;
 		case ALGO_MERAKI:
 			rc = scanhash_meraki(thr_id, &work, max_nonce, &hashes_done);
@@ -3983,7 +3996,9 @@ static bool stratum_handle_response(char *buf)
 			restart_threads();
 		}
 	} else {
-		if (!res_val)
+		const bool progpowz = opt_algo == ALGO_PROGPOWZ;
+		const bool has_error = err_val && !json_is_null(err_val);
+		if (!res_val && !(progpowz && has_error))
 			goto out;
 		/* errors are [code, "msg", ...] here, or {"code": n, "msg": "..."} (Pearl),
 		 * or the JSON-RPC {"code": n, "message": "..."} */
@@ -3994,7 +4009,13 @@ static bool stratum_handle_response(char *buf)
 				reason = json_string_value(json_object_get(err_val, "message"));
 		} else if (err_val)
 			reason = json_string_value(json_array_get(err_val, 1));
-		share_result(json_is_true(res_val), stratum.pooln, sharediff, reason);
+		bool accepted = json_is_true(res_val);
+		if (progpowz) {
+			// EthProxy pools may wrap the share result in a status object.
+			const char *status = json_string_value(json_object_get(res_val, "status"));
+			accepted = !has_error && (accepted || (status && !strcmp(status, "OK")));
+		}
+		share_result(accepted, stratum.pooln, sharediff, reason);
 	}
 
 	ret = true;
@@ -4091,7 +4112,11 @@ wait_stratum_url:
 		if (switchn != pool_switch_count) goto pool_switched;
 
 		if (stratum.job.job_id &&
-		    (!g_work_time || strncmp(stratum.job.job_id, g_work.job_id + 8, sizeof(g_work.job_id)-8))) {
+		    (!g_work_time || strncmp(stratum.job.job_id, g_work.job_id + 8, sizeof(g_work.job_id)-8) ||
+		     (opt_algo == ALGO_PROGPOWZ &&
+		      (stratum.job.height != g_work.height ||
+		       memcmp(stratum.job.kawpow_seed, g_work.kawpow_seed, 32) ||
+		       memcmp(stratum.job.kawpow_target, g_work.kawpow_target, 32))))) {
 			pthread_mutex_lock(&g_work_lock);
 			if (stratum_gen_work(&stratum, &g_work))
 				g_work_time = time(NULL);
@@ -4145,6 +4170,9 @@ wait_stratum_url:
 				    switchn != pool_switch_count)
 					break;
 				if (++waited >= opt_timeout)
+					break;
+				if (opt_algo == ALGO_PROGPOWZ && waited % 5 == 0 &&
+				    !progpowz_stratum_get_work(&stratum))
 					break;
 			}
 			if (ready) {

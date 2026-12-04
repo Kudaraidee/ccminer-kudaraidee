@@ -26,4 +26,4 @@ void pp_dag_epochs(const pp_params& p, int epoch,
 // Build a light epoch context: light cache sized for light_epoch and seeded with
 // seed_epoch, full_dataset_num_items sized for full_epoch. Free with
 // ethash_destroy_epoch_context.
-ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, int full_epoch);
+ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, int full_epoch, bool zano);

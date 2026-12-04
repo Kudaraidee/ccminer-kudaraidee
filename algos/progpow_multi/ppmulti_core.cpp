@@ -63,7 +63,7 @@ const ethash::epoch_context& host_ctx_for(core_state* s, int epoch)
         // host re-verification matches the kernel exactly.
         int se, le, fe;
         pp_dag_epochs(s->params, epoch, &se, &le, &fe);
-        s->host_ctx = pp_create_epoch_context(se, le, fe);
+        s->host_ctx = pp_create_epoch_context(se, le, fe, s->params.seal_mode == PP_SEAL_ZANO);
         s->host_epoch = epoch;
     }
     return *s->host_ctx;
@@ -101,7 +101,7 @@ extern "C" int ppmulti_core_ensure(void* h, int height, int* regenerated)
     int se, le, fe;
     pp_dag_epochs(s->params, epoch, &se, &le, &fe);
     bool re = false;
-    bool ok = s->dag.ensure(se, le, fe, &re);
+    bool ok = s->dag.ensure(se, le, fe, &re, s->params.seal_mode == PP_SEAL_ZANO);
     if (regenerated) *regenerated = re ? 1 : 0;
     return ok ? 1 : 0;
 }

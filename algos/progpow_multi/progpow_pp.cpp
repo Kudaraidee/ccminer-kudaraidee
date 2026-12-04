@@ -2,12 +2,7 @@
 //
 // Parameterized ProgPoW reference (see progpow_pp.hpp). Derived operation-for-
 // operation from algos/kawpow/ethash/progpow.cpp (Apache-2.0, Pawel Bylica);
-// the only changes are: period_length / num_regs / cnt_cache / cnt_math are read
-// from pp_params instead of file-scope constants, register arrays are sized to
-// the maximum (32) and iterated to p.num_regs, and the keccak seal is either the
-// 15 branded words (KawPoW-style) or the original ProgPoW padding (FiroPoW-style)
-// per p.seal_mode. The RNG walk order is preserved exactly, so output is
-// bit-identical to each variant's reference.
+// Variant parameters select the random program and the Keccak input layout.
 
 #include "progpow_pp.hpp"
 
@@ -170,7 +165,9 @@ void round(const epoch_context& context, uint32_t r, mix_t& mix, mix_rng_state s
             if (src2 >= src1)
                 ++src2;
 
-            const auto sel1 = state.rng();
+            const auto selector = state.rng();
+            // ProgPoW 0.9.2 numbers clz and popcount before addition.
+            const auto sel1 = p.seal_mode == PP_SEAL_ZANO ? selector % 11 + 9 : selector;
             const auto dst = state.next_dst();
             const auto sel2 = state.rng();
 
@@ -257,6 +254,35 @@ hash256 hash_mix(const epoch_context& context, const pp_params& p, int block_num
 result hash(const epoch_context& context, const pp_params& p, int block_number,
     const hash256& header_hash, uint64_t nonce) noexcept
 {
+    if (p.seal_mode == PP_SEAL_ZANO)
+    {
+        uint32_t state[25] = {};
+        for (int i = 0; i < 8; ++i)
+            state[i] = le::uint32(header_hash.word32s[i]);
+        state[8] = static_cast<uint32_t>(nonce);
+        state[9] = static_cast<uint32_t>(nonce >> 32);
+        keccak_progpow_256(state);
+
+        // Read the first eight output bytes as a big-endian uint64_t,
+        // then split it into low and high words for KISS99 and final Keccak.
+        uint32_t seed[] = {bswap32(state[1]), bswap32(state[0])};
+        const hash256 mix = hash_mix(context, p, block_number, seed, calculate_dataset_item_2048_zano);
+
+        uint32_t final_state[25] = {};
+        for (int i = 0; i < 8; ++i)
+            final_state[i] = le::uint32(header_hash.word32s[i]);
+        final_state[8] = seed[0];
+        final_state[9] = seed[1];
+        for (int i = 0; i < 8; ++i)
+            final_state[10 + i] = le::uint32(mix.word32s[i]);
+        keccak_progpow_256(final_state);
+
+        hash256 output;
+        for (int i = 0; i < 8; ++i)
+            output.word32s[i] = le::uint32(final_state[i]);
+        return {output, mix};
+    }
+
     uint32_t hash_seed[2];  // KISS99 initiator
     uint32_t state2[8];
 
