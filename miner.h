@@ -657,6 +657,7 @@ extern bool have_stratum;
 extern bool opt_stratum_stats;
 extern char *opt_user_agent;
 extern char *opt_cert;
+extern bool opt_no_strict_ssl;
 extern char *opt_verthash_data;
 extern char *opt_proxy;
 extern long opt_proxy_type;

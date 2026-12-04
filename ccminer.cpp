@@ -189,6 +189,7 @@ pthread_mutex_t stratum_sock_lock;
 pthread_mutex_t stratum_work_lock;
 
 char *opt_cert;
+bool opt_no_strict_ssl = false;
 char *opt_verthash_data = NULL;  // --verthash-data <path> to verthash.dat
 bool opt_gen_verthash_data = false;  // --generate-verthash-dat: (re)create it, then exit
 // verthash.dat generator / loader (algos/verthash/verthash-data.cpp)
@@ -427,6 +428,7 @@ Options:\n\
   -O, --userpass=U:P    username:password pair for mining server\n\
   -u, --user=USERNAME   username for mining server\n\
   -p, --pass=PASSWORD   password for mining server\n\
+      --no-strict-ssl   skip TLS certificate and hostname verification\n\
       --cert=FILE       certificate for mining server using SSL\n\
       --verthash-data=FILE  path to verthash.dat (verthash; default ./verthash.dat)\n\
       --generate-verthash-dat  (re)create the verthash.dat at --verthash-data, then exit\n\
@@ -549,6 +551,7 @@ struct option options[] = {
 	{ "no-gbt", 0, NULL, 1011 },
 	{ "no-longpoll", 0, NULL, 1003 },
 	{ "no-stratum", 0, NULL, 1007 },
+	{ "no-strict-ssl", 0, NULL, 1218 },
 	{ "no-autotune", 0, NULL, 1004 },  // scrypt
 	{ "interactive", 1, NULL, 1050 },  // scrypt
 	{ "lookup-gap", 1, NULL, 'L' },    // scrypt
@@ -4587,6 +4590,9 @@ void parse_arg(int key, char *arg)
 		free(opt_proxy);
 		opt_proxy = strdup(arg);
 		pool_set_creds(cur_pooln);
+		break;
+	case 1218: /* --no-strict-ssl */
+		opt_no_strict_ssl = true;
 		break;
 	case 1001:
 		free(opt_cert);

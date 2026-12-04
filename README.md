@@ -233,7 +233,10 @@ libcurl's `https://` transport, so the connection is a real TLS socket rather
 than a plaintext one with an encrypted-looking scheme name. This also works
 for URLs delivered by an `X-Stratum` header, and `mining.reconnect` keeps the
 original scheme instead of falling back to plaintext. Use `--cert` to supply a
-custom CA bundle; libcurl 7.18.2 or newer is required (for
+custom CA bundle. `--no-strict-ssl` skips
+certificate and hostname verification for Stratum TLS and HTTPS mining RPC.
+The server identity is unchecked in this mode.
+libcurl 7.18.2 or newer is required (for
 `curl_easy_send()`/`curl_easy_recv()`).
 
 Nebhash
