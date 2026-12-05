@@ -1,6 +1,6 @@
 /*
- * VerusHash 2.2 (Verus Coin / PBaaS) - ccminer scan loop, kernel launch and
- * self-tests.
+ * VerusHash 2.2 / 2.3 (Verus Coin / PBaaS) - ccminer scan loop, kernel launch
+ * and self-tests. Solution version >= 9 hashes with 2.3; one kernel per version.
  *
  * One hash per warp (verus_warp.cuh): the selector of the CLHash core is
  * warp-uniform, so every branch is uniform and the lanes split the AES, CLMUL
@@ -74,7 +74,7 @@ static void vr_shape(int dev, int *tpb, int *blocks, size_t *smem)
 /* job: curBuf as 16 little-endian words, half[64] (VerusHashHalf output) with
  * the 11 job-constant nonce bytes over bytes 32..42; the counter bytes 43..46
  * are zero and filled in per nonce */
-struct vr_job { uint32_t cb[16]; };
+struct vr_job { uint32_t cb[16]; uint32_t cq[8]; };   /* cq: clmul of pbuf 1 and 3 */
 
 /* curBuf for counter n. volatile, so the reload after clhash is not merged
  * with the first load. */
@@ -91,6 +91,7 @@ __device__ __forceinline__ void vr_load_cb(uint32_t cb[16], const vr_job *job, u
 }
 
 /* dynamic shared: AES tables | pristine key | per warp: ov[64][4] idx[64] map[512] */
+template <bool V23>
 __global__ void __launch_bounds__(VR_TPB, VR_MINB)
 verus_gpu_hash(const uint32_t *gK, const uint32_t *gT0, const vr_job *job,
                uint32_t first, uint32_t count, uint32_t target7,
@@ -123,7 +124,10 @@ verus_gpu_hash(const uint32_t *gK, const uint32_t *gT0, const vr_job *job,
 		uint32_t cb[16];
 		uint8_t out[32];
 		vr_load_cb(cb, job, n);
-		const uint64_t inter = vp_clhash(&o, cb, sT, (vp_stats *) 0);
+		vl cq[2];
+		cq[0] = vl_make(__ldg(job->cq + vw_q()));
+		cq[1] = vl_make(__ldg(job->cq + 4 + vw_q()));
+		const uint64_t inter = vp_clhash<V23>(&o, cb, sT, (vp_stats *) 0, cq);
 		vr_load_cb(cb, job, n);        /* reloaded: no registers held across clhash */
 		vp_hash_tail(out, 0, cb, inter, &o, sT, (vp_stats *) 0);
 		if (vw_lane() == 0) {
@@ -151,6 +155,7 @@ struct alignas(16) vr_host {
 	uint8_t prefix[VR_HALF_LEN];
 	bool    valid;
 	bool    warned;
+	uint32_t sol_version;   /* last hashed, for the switch log line */
 };
 static vr_host *vr_h[MAX_GPUS];
 
@@ -175,6 +180,11 @@ static bool vr_set_base(int dev, const uint8_t half[64], const uint8_t base[11])
 	memcpy(b + 32, base, 11);
 	memset(b + 43, 0, 4);
 	for (int k = 0; k < 16; k++) j.cb[k] = vr_le32(b + 4 * k);
+	/* pbuf 1 = b1 ^ b3 and pbuf 3 = b3 do not depend on the nonce (in b2) */
+	const vp128 b3 = vp_loadw(j.cb + 12);
+	const vp128 cq1 = vp_clmul_x10(vp_xor(vp_loadw(j.cb + 4), b3)), cq3 = vp_clmul_x10(b3);
+	memcpy(j.cq, cq1.w, 16);
+	memcpy(j.cq + 4, cq3.w, 16);
 	return cudaMemcpy(d_job[dev], &j, sizeof j, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
@@ -185,19 +195,23 @@ static bool vr_upload(int dev, const uint8_t *keybuf, const uint8_t half[64], co
 }
 
 /* res[0..1] are armed here; w7out (optional) receives word 7 of every hash */
-static bool vr_launch(int dev, uint32_t first, uint32_t count, uint32_t target7, uint32_t *w7out)
+static bool vr_launch(int dev, bool v23, uint32_t first, uint32_t count, uint32_t target7,
+                      uint32_t *w7out)
 {
 	if (cudaMemset(d_res[dev], 0xff, 2 * sizeof(uint32_t)) != cudaSuccess)
 		return false;
-	verus_gpu_hash<<<vr_blocks[dev], vr_tpb[dev], vr_smem[dev]>>>(
-		d_K[dev], d_T[dev], d_job[dev], first, count, target7, d_res[dev], w7out);
+	if (v23)
+		verus_gpu_hash<true><<<vr_blocks[dev], vr_tpb[dev], vr_smem[dev]>>>(
+			d_K[dev], d_T[dev], d_job[dev], first, count, target7, d_res[dev], w7out);
+	else
+		verus_gpu_hash<false><<<vr_blocks[dev], vr_tpb[dev], vr_smem[dev]>>>(
+			d_K[dev], d_T[dev], d_job[dev], first, count, target7, d_res[dev], w7out);
 	return cudaGetLastError() == cudaSuccess;
 }
 
-static uint64_t s_rng;
-static uint64_t vr_splitmix(void)
+static uint64_t vr_splitmix(uint64_t *s)
 {
-	uint64_t z = (s_rng += 0x9e3779b97f4a7c15ULL);
+	uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
 	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
 	return z ^ (z >> 31);
@@ -205,97 +219,135 @@ static uint64_t vr_splitmix(void)
 
 /* Device word 7 against the host over `span` nonces of the job in h. */
 static bool vr_compare(int dev, vr_host *h, const uint8_t base[11], uint32_t first,
-                       uint32_t span, uint32_t *bad)
+                       uint32_t span, bool v23, uint32_t *bad)
 {
 	uint32_t *w7 = (uint32_t *) malloc(span * sizeof(uint32_t));
 	if (!w7) return false;
-	bool ran = vr_launch(dev, first, span, 0, d_w7[dev]) &&
+	bool ran = vr_launch(dev, v23, first, span, 0, d_w7[dev]) &&
 	           cudaMemcpy(w7, d_w7[dev], span * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
 	*bad = 0;
 	for (uint32_t i = 0; ran && i < span; i++) {
 		uint8_t nonce[15], hash[32] = { 0 };
 		vr_nonce(nonce, base, first + i);
-		verus_host_hash(hash, h->half, nonce, h->keybuf, 0);
+		verus_host_hash(hash, h->half, nonce, h->keybuf, 0, v23);
 		if (vr_le32(hash + 28) != w7[i]) (*bad)++;
 	}
 	free(w7);
 	return ran;
 }
 
-/* Fail-closed self-test:
- *   1. host chain against the KAT block's published hash
- *   2. device, same block
- *   3. negative: a flipped bit must change the device result
- *   4. device against host on a fixed random job, 1024 nonces
- * Leg 4 is needed because the KAT block is a degenerate job: its first selector
- * repeats for all 32 iterations, so it runs only one of the 8 mixer cases. */
+/* One vector on host (full digest) and device (word 7 + candidate report for
+ * pre's own nonce). With neg_ok, a flipped bit must change the device result.
+ * Returns false only on a CUDA fault. */
+static bool vr_vector(int dev, vr_host *t, const uint8_t *pre, const uint8_t want[32],
+                      bool *host_ok, bool *dev_ok, bool *neg_ok)
+{
+	const bool v23 = verus_solution_version(pre + VERUS_BASE_SIZE) >= VERUS_SOLUTION_V2_3;
+	uint8_t hash[32], base[11];
+	uint32_t w7 = 0, res[2] = { 0, 0 };
+
+	*host_ok = verus_host_full(hash, pre, VR_PREIMAGE) && !memcmp(hash, want, 32);
+	*dev_ok = false;
+	if (!verus_host_prologue(pre, VR_HALF_LEN, t->half, t->keybuf))
+		return true;
+	const uint32_t n = vr_le32(pre + VR_HALF_LEN + 11);
+	memcpy(base, pre + VR_HALF_LEN, 11);
+	bool ran = vr_upload(dev, t->keybuf, t->half, base) &&
+	           vr_launch(dev, v23, n, 1, 0xffffffffu, d_w7[dev]) &&
+	           cudaMemcpy(&w7, d_w7[dev], 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+	           cudaMemcpy(res, d_res[dev], sizeof res, cudaMemcpyDeviceToHost) == cudaSuccess;
+	*dev_ok = ran && w7 == vr_le32(want + 28) && res[0] == n;
+	if (ran && neg_ok) {
+		uint8_t badhalf[64];
+		uint32_t w7n = w7;
+		memcpy(badhalf, t->half, 64);
+		badhalf[3] ^= 0x10;
+		ran = vr_upload(dev, t->keybuf, badhalf, base) &&
+		      vr_launch(dev, v23, n, 1, 0, d_w7[dev]) &&
+		      cudaMemcpy(&w7n, d_w7[dev], 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+		*neg_ok = ran && w7n != w7;
+	}
+	return ran;
+}
+
+/* Fail-closed self-test, host and device:
+ *   1. block 4174000 (2.2) + negative
+ *   2. the same block as solution version 9 (2.3)
+ *   3. the 2.2 key store order vector
+ *   4. device against host on a random job, 1024 nonces, 2.2 and 2.3
+ * Block 4174000 runs only one of the 8 mixer cases, hence legs 3 and 4. */
 static void verus_device_selftest(int thr_id, int dev)
 {
-	static vr_host t;      /* this function's own state */
-	uint8_t pre[VR_PREIMAGE], base[11], hash[32];
-	bool host_ok, kat_ok = false, rnd_ok = false, neg_ok = false, ran = true;
-	uint32_t bad = 0, w7 = 0;
+	static vr_host t_dev[MAX_GPUS];   /* per GPU: the GPU threads initialise concurrently */
+	vr_host &t = t_dev[dev];
+	uint8_t pre[VR_PREIMAGE], base[11];
+	bool ran, neg_ok = false, rnd_ok[2] = { false, false };
+	bool host_ok[3] = { false, false, false }, dev_ok[3] = { false, false, false };
+	uint32_t bad[2] = { 0, 0 };
 
 	/* leg 1 */
 	memcpy(pre, verus_kat_block, VR_PREIMAGE);
 	verus_host_clear_noncanonical(pre);
-	host_ok = verus_host_full(hash, pre, VR_PREIMAGE) && !memcmp(hash, verus_kat_hash, 32);
+	ran = vr_vector(dev, &t, pre, verus_kat_hash, &host_ok[0], &dev_ok[0], &neg_ok);
 
-	/* leg 2: the block's own nonce, target open */
-	if (verus_host_prologue(pre, VR_HALF_LEN, t.half, t.keybuf)) {
-		const uint32_t n = vr_le32(pre + VR_HALF_LEN + 11);
-		uint32_t res[2] = { 0, 0 };
-		memcpy(base, pre + VR_HALF_LEN, 11);
-		ran = vr_upload(dev, t.keybuf, t.half, base) &&
-		      vr_launch(dev, n, 1, 0xffffffffu, d_w7[dev]) &&
-		      cudaMemcpy(&w7, d_w7[dev], 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
-		      cudaMemcpy(res, d_res[dev], sizeof res, cudaMemcpyDeviceToHost) == cudaSuccess;
-		kat_ok = ran && w7 == vr_le32(verus_kat_hash + 28) && res[0] == n;
+	/* leg 2 */
+	pre[VERUS_BASE_SIZE] = VERUS_KAT_V23_VERSION;
+	ran = ran && vr_vector(dev, &t, pre, verus_kat_v23_hash, &host_ok[1], &dev_ok[1], NULL);
 
-		/* leg 3: one bit of the half state flipped */
-		uint8_t badhalf[64];
-		memcpy(badhalf, t.half, 64);
-		badhalf[3] ^= 0x10;
-		uint32_t w7n = w7;
-		ran = ran && vr_upload(dev, t.keybuf, badhalf, base) &&
-		      vr_launch(dev, n, 1, 0, d_w7[dev]) &&
-		      cudaMemcpy(&w7n, d_w7[dev], 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-		neg_ok = ran && w7n != w7;
+	/* leg 3 */
+	memcpy(pre, verus_kat_block, VR_PREIMAGE);
+	verus_host_clear_noncanonical(pre);
+	pre[100] += 1;
+	{
+		uint8_t *nn = pre + VR_HALF_LEN + 11;
+		const uint32_t n = VERUS_KAT_ORDER_NONCE;
+		nn[0] = (uint8_t) n;         nn[1] = (uint8_t) (n >> 8);
+		nn[2] = (uint8_t) (n >> 16); nn[3] = (uint8_t) (n >> 24);
 	}
+	ran = ran && vr_vector(dev, &t, pre, verus_kat_order_hash, &host_ok[2], &dev_ok[2], NULL);
 
 	/* leg 4: reaches every mixer case */
-	s_rng = 0x2545f4914f6cdd1dULL;
+	uint64_t rng = 0x2545f4914f6cdd1dULL;
 	for (int i = 0; i < VR_PREIMAGE; i += 8) {
-		const uint64_t z = vr_splitmix();
+		const uint64_t z = vr_splitmix(&rng);
 		memcpy(pre + i, &z, VR_PREIMAGE - i < 8 ? VR_PREIMAGE - i : 8);
 	}
 	pre[140] = 0xfd; pre[141] = 0x40; pre[142] = 0x05;
 	if (ran && verus_host_prologue(pre, VR_HALF_LEN, t.half, t.keybuf)) {
 		memcpy(base, pre + VR_HALF_LEN, 11);
-		ran = vr_upload(dev, t.keybuf, t.half, base) && vr_compare(dev, &t, base, 0, 1024, &bad);
-		rnd_ok = ran && bad == 0;
+		ran = vr_upload(dev, t.keybuf, t.half, base);
+		for (int v = 0; ran && v < 2; v++) {
+			ran = vr_compare(dev, &t, base, 0, 1024, v == 1, &bad[v]);
+			rnd_ok[v] = ran && bad[v] == 0;
+		}
 	}
 	if (!ran) selftest_cuda_fault();
 
 	if (vr_h[dev]) vr_h[dev]->valid = false;   /* the device job is the test's now */
 
-	const bool passed = host_ok && kat_ok && rnd_ok && neg_ok;
+	const bool passed = host_ok[0] && host_ok[1] && host_ok[2] && dev_ok[0] && dev_ok[1] &&
+	                    dev_ok[2] && neg_ok && rnd_ok[0] && rnd_ok[1];
 	if (!passed)
-		gpulog(LOG_ERR, thr_id, "verus self-test FAILED (host KAT %s, device KAT %s, "
-		       "random job %u/1024 wrong, negative %s)", host_ok ? "ok" : "BAD",
-		       kat_ok ? "ok" : "BAD", bad, neg_ok ? "ok" : "BAD");
+		gpulog(LOG_ERR, thr_id, "verus self-test FAILED (host/device: 2.2 KAT %s/%s, "
+		       "2.3 KAT %s/%s, store order %s/%s; random job wrong: 2.2 %u/1024, "
+		       "2.3 %u/1024; negative %s)",
+		       host_ok[0] ? "ok" : "BAD", dev_ok[0] ? "ok" : "BAD",
+		       host_ok[1] ? "ok" : "BAD", dev_ok[1] ? "ok" : "BAD",
+		       host_ok[2] ? "ok" : "BAD", dev_ok[2] ? "ok" : "BAD",
+		       bad[0], bad[1], neg_ok ? "ok" : "BAD");
 	else if (opt_debug)
-		gpulog(LOG_DEBUG, thr_id, "verus self-test OK (block %d KAT host + device, "
-		       "1024-nonce random job, negative)", VERUS_KAT_HEIGHT);
+		gpulog(LOG_DEBUG, thr_id, "verus self-test OK (block %d KAT 2.2 + 2.3 + store "
+		       "order, host + device; 1024-nonce random job 2.2 + 2.3; negative)",
+		       VERUS_KAT_HEIGHT);
 	selftest_gate(thr_id, "verus", passed);
 }
 
 /* -D: a fresh job's first VR_DIFF_SPAN nonces, device word 7 against the host */
 static void vr_debug_differential(int thr_id, int dev, vr_host *h, const uint8_t base[11],
-                                  uint32_t first)
+                                  uint32_t first, bool v23)
 {
 	uint32_t bad = 0;
-	if (!vr_compare(dev, h, base, first, VR_DIFF_SPAN, &bad))
+	if (!vr_compare(dev, h, base, first, VR_DIFF_SPAN, v23, &bad))
 		gpulog(LOG_WARNING, thr_id, "verus differential could not run");
 	else if (bad)
 		gpulog(LOG_ERR, thr_id, "verus DIFFERENTIAL MISMATCH: %u of %u nonces from %08x",
@@ -334,7 +386,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		}
 		CUDA_CALL_OR_RET_X(cudaSetDevice(dev), -1);
 		vr_shape(dev, &vr_tpb[dev], &vr_blocks[dev], &vr_smem[dev]);
-		if (cudaFuncSetAttribute(verus_gpu_hash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+		if (cudaFuncSetAttribute(verus_gpu_hash<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+		                         (int) vr_smem[dev]) != cudaSuccess ||
+		    cudaFuncSetAttribute(verus_gpu_hash<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
 		                         (int) vr_smem[dev]) != cudaSuccess) {
 			applog(LOG_ERR, "verus: GPU #%d cannot give %u B of shared memory per block",
 			       dev, (unsigned) vr_smem[dev]);
@@ -370,6 +424,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		memcpy(pre, verus_kat_block, VR_PREIMAGE);
 		pre[100] ^= 1;
 		memcpy(base, verus_kat_block + VR_HALF_LEN, 11);
+		/* VERUS_BENCH_V23=1: benchmark 2.3 */
+		if (getenv("VERUS_BENCH_V23"))
+			pre[VERUS_BASE_SIZE] = VERUS_SOLUTION_V2_3;
 	} else {
 		if (sol_len != VERUS_SOLUTION_FIXED) {
 			if (!h->warned)
@@ -398,6 +455,13 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		}
 	}
 	h->warned = false;
+	const uint32_t sol_version = verus_solution_version(pre + VERUS_BASE_SIZE);
+	const bool v23 = sol_version >= VERUS_SOLUTION_V2_3;
+	if (sol_version != h->sol_version) {
+		gpulog(LOG_NOTICE, thr_id, "VerusHash %s active, solution version %u",
+		       v23 ? "2.3" : "2.2", sol_version);
+		h->sol_version = sol_version;
+	}
 	verus_host_clear_noncanonical(pre);
 
 	/* the prologue only when the 1472 job-constant bytes change */
@@ -411,7 +475,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		}
 		h->valid = true;
 		if (opt_debug)
-			vr_debug_differential(thr_id, dev, h, base, first_nonce);
+			vr_debug_differential(thr_id, dev, h, base, first_nonce, v23);
 	} else if (!vr_set_base(dev, h->half, base)) {
 		applog(LOG_ERR, "verus: GPU #%d job upload failed", dev);
 		return -1;
@@ -423,7 +487,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 	do {
 		const uint32_t cnt = (uint64_t) n + batch > (uint64_t) max_nonce ? max_nonce - n : batch;
 		uint32_t res[2];
-		if (!vr_launch(dev, n, cnt, ptarget[7], NULL) ||
+		if (!vr_launch(dev, v23, n, cnt, ptarget[7], NULL) ||
 		    cudaMemcpy(res, d_res[dev], sizeof res, cudaMemcpyDeviceToHost) != cudaSuccess) {
 			applog(LOG_ERR, "verus: GPU #%d launch failed: %s", dev,
 			       cudaGetErrorString(cudaGetLastError()));

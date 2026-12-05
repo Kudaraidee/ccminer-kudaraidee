@@ -59,7 +59,7 @@ ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  algos/progpow_multi/ppmulti_core.cpp \
 			  algos/progpow_multi/ppmulti_bridge.cpp \
 			  algos/hoohash/cuda_hoohashv110.cu algos/hoohash/hoohash.cu \
-			  algos/hoohash/hoohash_device.cuh \
+			  algos/hoohash/hoohash_device.cuh algos/hoohash/hoosat_ref.h \
 			  algos/evohash/evohash.cu \
 			  algos/ghostrider/ghostrider.cu \
 			  algos/mike/mike.cu algos/mike/mike_hash.cpp \
@@ -270,6 +270,9 @@ algos/equihash/cuda_equi24b_192.o: algos/equihash/cuda_equi24b_192.cu algos/equi
 # No fast-math; disable FMA contraction; precise div/sqrt; no flush-to-zero.
 algos/hoohash/cuda_hoohashv110.o: algos/hoohash/cuda_hoohashv110.cu
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 --fmad=false --prec-div=true --prec-sqrt=true --ftz=false -o $@ -c $<
+
+algos/hoohash/hoohash.o: algos/hoohash/hoohash.cu algos/hoohash/hoosat_ref.h
+	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 -o $@ -c $<
 
 # homescrypt: its consensus binary32 FMA chain gets the same strict-FP flags.
 algos/homescrypt/homescrypt.o: algos/homescrypt/homescrypt.cu algos/homescrypt/homescrypt.h algos/homescrypt/homescrypt_kat.h

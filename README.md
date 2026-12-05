@@ -85,6 +85,7 @@ Select with `-a <name>`. Common aliases are shown in parentheses.
 | `hmq1725` (`hmq17`) | HMQ1725 (Doubloons / Espers) |
 | `homescrypt` | HomeScrypt v1.2 (Lumenite) |
 | `hoohash` (`hoohashv110`, `pepepow`) | HoohashV110 (PEPEPOW) |
+| `hoosat` (`htn`) | HoohashV110 (Hoosat Network, htn-stratum-bridge pools) |
 | `hsr` (`hshare`) | HShare / HSR (X13 + SM3) |
 | `jackpot` | JHA v8 |
 | `jha` | JHA |
@@ -137,7 +138,7 @@ Select with `-a <name>`. Common aliases are shown in parentheses.
 | `vanilla` | Blake256-8 (VNL) |
 | `veltor` (`thorsriddle`) | Veltor (Thorsriddle + Streebog) |
 | `verthash` | Verthash (Vertcoin) |
-| `verus` (`verushash`) | VerusHash 2.2 (Verus, PBaaS) |
+| `verus` (`verushash`) | VerusHash 2.2 / 2.3 (Verus, PBaaS) |
 | `whirlcoin` | Old Whirlcoin (Whirlpool) |
 | `whirlpool` (`whirl`) | Whirlpool |
 | `whirlpoolx` | WhirlpoolX |

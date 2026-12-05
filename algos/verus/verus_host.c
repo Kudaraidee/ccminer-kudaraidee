@@ -1,4 +1,4 @@
-/* VerusHash 2.2 host chain, transcribed from cpuminer-opt algo/verus/verus-gate.c
+/* VerusHash 2.2/2.3 host chain, transcribed from cpuminer-opt algo/verus/verus-gate.c
  * (itself from the VerusCoin ccminer, verusscan.cpp). */
 #include "verus_host_target.h"
 #include "verus_host.h"
@@ -103,7 +103,8 @@ int verus_host_prologue( const uint8_t *pre, int half_len, uint8_t half[64],
 }
 
 uint64_t verus_host_hash( uint8_t hash[32], const uint8_t half[64],
-                          const uint8_t nonce15[15], void *keybuf, int full )
+                          const uint8_t nonce15[15], void *keybuf, int full,
+                          int v23 )
 {
 	u128 *key = (u128*)keybuf;
 	u128 *g_prand   = key + VERUS_KEY_SIZE128;
@@ -114,8 +115,9 @@ uint64_t verus_host_hash( uint8_t hash[32], const uint8_t half[64],
 	memcpy( curBuf, half, 64 );
 	memcpy( curBuf + 32, nonce15, VERUS_NONCE_SPACE );
 
-	uint64_t intermediate = verusclhashv2_2( key, curBuf, 511, fixrand, fixrandex,
-	                                         g_prand, g_prandex );
+	uint64_t intermediate = v23
+		? verusclhashv2_3( key, curBuf, 511, fixrand, fixrandex, g_prand, g_prandex )
+		: verusclhashv2_2( key, curBuf, 511, fixrand, fixrandex, g_prand, g_prandex );
 
 	/* fill2: curBuf[47] = byte 0, curBuf[48..63] = bytes 1..7,0,1..7,0 */
 	const __m128i shuf2 = _mm_setr_epi8( 1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0 );
@@ -140,10 +142,11 @@ int verus_host_full( uint8_t out[32], const uint8_t *pre, int pre_len )
 	VH_ALIGN(32) uint8_t half[64];
 	const int half_len = pre_len - VERUS_NONCE_SPACE;
 
-	if ( pre_len < VERUS_BASE_SIZE || ( pre_len % 32 ) != VERUS_NONCE_SPACE )
+	if ( half_len < VERUS_BASE_SIZE + 4 || ( pre_len % 32 ) != VERUS_NONCE_SPACE )
 		return 0;
 	if ( !verus_host_prologue( pre, half_len, half, keybuf ) ) return 0;
-	verus_host_hash( out, half, pre + half_len, keybuf, 1 );
+	verus_host_hash( out, half, pre + half_len, keybuf, 1,
+	                 verus_solution_version( pre + VERUS_BASE_SIZE ) >= VERUS_SOLUTION_V2_3 );
 	return 1;
 }
 
@@ -154,8 +157,9 @@ int verus_host_prologue( const uint8_t *pre, int half_len, uint8_t half[64],
                          void *keybuf )
 { (void)pre; (void)half_len; (void)half; (void)keybuf; return 0; }
 uint64_t verus_host_hash( uint8_t hash[32], const uint8_t half[64],
-                          const uint8_t nonce15[15], void *keybuf, int full )
-{ (void)hash; (void)half; (void)nonce15; (void)keybuf; (void)full; return 0; }
+                          const uint8_t nonce15[15], void *keybuf, int full,
+                          int v23 )
+{ (void)hash; (void)half; (void)nonce15; (void)keybuf; (void)full; (void)v23; return 0; }
 int verus_host_full( uint8_t out[32], const uint8_t *pre, int pre_len )
 { (void)out; (void)pre; (void)pre_len; return 0; }
 

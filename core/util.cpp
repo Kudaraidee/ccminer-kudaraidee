@@ -1318,6 +1318,190 @@ static const char *get_stratum_session_id(json_t *val)
 	return NULL;
 }
 
+// ---------------------------------------------------------------------------
+// Hoosat (HTN), htn-stratum-bridge dialect. See algos/hoohash/README.md.
+
+// Share target of a bridge difficulty: target = 2^224 / diff as the bridge computes it
+// (big.Float, 53-bit mantissa: its maxTarget constant rounds to 2^224), minus one so the
+// miner never sends a share the bridge would call weak. LE words, target[7] = MSW.
+void hoosat_diff_to_target(uint32_t *target, double diff)
+{
+	memset(target, 0, 32);
+	if (!(diff > 0.0)) diff = 1.0;
+	const double v = ldexp(1.0, 224) / diff;
+	uint64_t w[4] = { 0, 0, 0, 0 };
+	if (v < 1.0) return;
+	if (v >= ldexp(1.0, 256)) {
+		memset(target, 0xff, 32);
+		return;
+	}
+	if (v < ldexp(1.0, 64)) {
+		w[0] = (uint64_t)v;
+	} else {
+		const int e = ilogb(v);                      /* 64 <= e <= 255 */
+		const uint64_t m = (uint64_t)ldexp(v, 63 - e); /* exact: v has <= 53 significant bits */
+		const int sh = e - 63, q = sh / 64, r = sh % 64;
+		w[q] = m << r;
+		if (r && q + 1 < 4) w[q + 1] = m >> (64 - r);
+	}
+	for (int i = 0; i < 4; i++) {                    /* minus one */
+		if (w[i]--) break;
+	}
+	for (int i = 0; i < 4; i++) {
+		target[2 * i] = (uint32_t)w[i];
+		target[2 * i + 1] = (uint32_t)(w[i] >> 32);
+	}
+}
+
+// Wrap every bare JSON integer of 19+ digits in quotes (strings are left alone), so
+// u64 values above 2^63 reach the parser as exact strings instead of failing it.
+static char *hoosat_quote_big_ints(const char *s)
+{
+	const size_t n = strlen(s);
+	char *o = (char*)malloc(2 * n + 1);
+	if (!o) return NULL;
+	size_t k = 0;
+	bool instr = false, esc = false;
+	for (size_t i = 0; i < n; i++) {
+		const char c = s[i];
+		if (instr) {
+			o[k++] = c;
+			if (esc) esc = false;
+			else if (c == '\\') esc = true;
+			else if (c == '"') instr = false;
+			continue;
+		}
+		if (c == '"') { instr = true; o[k++] = c; continue; }
+		const bool tok_start = (i == 0) || !(isdigit((unsigned char)s[i-1]) || s[i-1] == '-' ||
+			s[i-1] == '.' || s[i-1] == 'e' || s[i-1] == 'E' || s[i-1] == '+');
+		if (isdigit((unsigned char)c) && tok_start) {
+			size_t j = i;
+			while (j < n && isdigit((unsigned char)s[j])) j++;
+			if (j - i >= 19 && (j >= n || (s[j] != '.' && s[j] != 'e' && s[j] != 'E'))) {
+				o[k++] = '"';
+				memcpy(o + k, s + i, j - i);
+				k += j - i;
+				o[k++] = '"';
+				i = j - 1;
+				continue;
+			}
+		}
+		o[k++] = c;
+	}
+	o[k] = '\0';
+	return o;
+}
+
+// One u64 from a JSON integer or a decimal string (as quoted above).
+static bool hoosat_json_u64(json_t *v, uint64_t *out)
+{
+	if (json_is_integer(v)) {
+		json_int_t x = json_integer_value(v);
+		if (x < 0) return false;
+		*out = (uint64_t)x;
+		return true;
+	}
+	const char *t = json_string_value(v);
+	if (!t || !*t || t[strspn(t, "0123456789")] != '\0') return false;
+	errno = 0;
+	*out = strtoull(t, NULL, 10);
+	return errno != ERANGE;
+}
+
+// set_extranonce [hex]: the top bytes of every 64-bit nonce this session.
+static bool hoosat_set_extranonce(struct stratum_ctx *sctx, json_t *params)
+{
+	const char *x = json_string_value(json_array_get(params, 0));
+	if (!x) {
+		applog(LOG_ERR, "Hoosat: set_extranonce without a hex string");
+		return false;
+	}
+	if (!strncmp(x, "0x", 2)) x += 2;
+	char buf[16];
+	size_t len = strlen(x);
+	if (len > 14 || strspn(x, "0123456789abcdefABCDEF") != len) {
+		applog(LOG_ERR, "Hoosat: unsupported extranonce \"%s\" (at most 7 bytes)", x);
+		return false;
+	}
+	/* An odd-length extranonce is a number: left-pad to whole bytes. */
+	snprintf(buf, sizeof(buf), "%s%s", (len & 1) ? "0" : "", x);
+	len = strlen(buf) / 2;
+	const uint64_t prefix = len ? (uint64_t)strtoull(buf, NULL, 16) << (64 - 8 * len) : 0;
+
+	pthread_mutex_lock(&stratum_work_lock);
+	sctx->job.xhash_prefix = prefix;
+	sctx->job.xhash_prefix_len = (uint8_t)len;
+	pthread_mutex_unlock(&stratum_work_lock);
+
+	if (opt_debug)
+		applog(LOG_DEBUG, "Hoosat: extranonce %s (%u bytes)", buf, (unsigned)len);
+	return true;
+}
+
+// mining.notify [job_id, [w0, w1, w2, w3], timestamp]: the pre-PoW hash as four u64 whose
+// little-endian bytes are the hash, and the header time in ms. A bridge client named
+// like BzMiner gets [job_id, "<80 hex>"] instead; accepted too (we never ask for it).
+static bool hoosat_stratum_notify(struct stratum_ctx *sctx, json_t *params)
+{
+	json_t *jid = json_array_get(params, 0);
+	json_t *jh  = json_array_get(params, 1);
+	char idbuf[32];
+	const char *job_id = json_string_value(jid);
+	if (!job_id && json_is_integer(jid)) {
+		snprintf(idbuf, sizeof(idbuf), "%lld", (long long)json_integer_value(jid));
+		job_id = idbuf;
+	}
+	uint8_t prePow[32];
+	uint64_t ts = 0;
+
+	if (!job_id || !*job_id || !jh) {
+		applog(LOG_ERR, "Hoosat notify: expected [job_id, header, timestamp]");
+		return false;
+	}
+	if (json_is_array(jh)) {
+		if (json_array_size(jh) != 4 || !hoosat_json_u64(json_array_get(params, 2), &ts)) {
+			applog(LOG_ERR, "Hoosat notify: expected 4 header words and a timestamp");
+			return false;
+		}
+		for (int k = 0; k < 4; k++) {
+			uint64_t w;
+			if (!hoosat_json_u64(json_array_get(jh, k), &w)) {
+				applog(LOG_ERR, "Hoosat notify: header word %d is not a u64", k);
+				return false;
+			}
+			for (int b = 0; b < 8; b++)
+				prePow[8 * k + b] = (uint8_t)(w >> (8 * b));
+		}
+	} else {
+		/* 64 hex of the hash bytes in order, then the timestamp's LE bytes as 16 hex */
+		const char *hx = json_string_value(jh);
+		uint8_t tsle[8];
+		if (!hx || strlen(hx) != 80 || !hex2bin(prePow, hx, 32) || !hex2bin(tsle, hx + 64, 8)) {
+			applog(LOG_ERR, "Hoosat notify: invalid header");
+			return false;
+		}
+		for (int b = 0; b < 8; b++)
+			ts |= (uint64_t)tsle[b] << (8 * b);
+	}
+
+	if (ts > INT64_MAX) return false;
+	char *new_job_id = strdup(job_id);
+	if (!new_job_id) return false;
+	pthread_mutex_lock(&stratum_work_lock);
+	free(sctx->job.job_id);
+	sctx->job.job_id = new_job_id;
+	memcpy(sctx->job.kawpow_header, prePow, 32);
+	sctx->job.hoosat_ts = (int64_t)ts;
+	sctx->job.is_kawpow = false;
+	memset(sctx->job.ntime, 0, 4);
+	sctx->job.height = 0;
+	sctx->job.clean = true;
+	sctx->job.diff = sctx->next_diff;
+
+	pthread_mutex_unlock(&stratum_work_lock);
+	return true;
+}
+
 static bool stratum_parse_extranonce(struct stratum_ctx *sctx, json_t *params, int pndx)
 {
 	const char* xnonce1;
@@ -1430,7 +1614,7 @@ start:
 	s = (char*)malloc(128 + strlen(ua) + (sctx->session_id ? strlen(sctx->session_id) : 0));
 	if (opt_algo == ALGO_NEBHASH)
 		sprintf(s, "{\"id\": 1, \"method\": \"mining.subscribe\", \"params\": [\"%s\", \"neb-pool/1\"]}", ua);
-	else if (opt_algo == ALGO_XHASH)
+	else if (opt_algo == ALGO_XHASH || opt_algo == ALGO_HOOSAT)
 		/* EthereumStratum/1.0.0 identifies itself in the subscribe params. */
 		sprintf(s, "{\"id\": 1, \"method\": \"mining.subscribe\", \"params\": [\"%s\", \"EthereumStratum/1.0.0\"]}", ua);
 	else if (retry)
@@ -1504,15 +1688,27 @@ start:
 			applog(LOG_DEBUG, "Nebhash chain id: %s", cid);
 	}
 
+	if (opt_algo == ALGO_HOOSAT) {
+		/* htn-stratum-bridge answers [true, "EthereumStratum/1.0.0"]: no extranonce
+		 * here. A bridge that uses one sends set_extranonce after authorize. */
+		pthread_mutex_lock(&stratum_work_lock);
+		free(sctx->xnonce1);
+		sctx->xnonce1 = NULL;
+		sctx->xnonce1_size = 0;
+		sctx->xnonce2_size = 0;
+		sctx->job.xhash_prefix = 0;
+		sctx->job.xhash_prefix_len = 0;
+		pthread_mutex_unlock(&stratum_work_lock);
+	}
 	// sid is param 1, extranonce params are 2 and 3
-	if (!stratum_parse_extranonce(sctx, res_val, 1)) {
+	else if (!stratum_parse_extranonce(sctx, res_val, 1)) {
 		goto out;
 	}
 
 	ret = true;
 
 	// session id (optional)
-	sid = get_stratum_session_id(res_val);
+	sid = opt_algo == ALGO_HOOSAT ? NULL : get_stratum_session_id(res_val);
 	if (opt_debug && sid)
 		applog(LOG_DEBUG, "Stratum session id: %s", sid);
 
@@ -1621,7 +1817,7 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
 	ret = true;
 
 	/* Pearl jobs carry no extranonce */
-	if (!opt_extranonce || opt_algo == ALGO_PEARLHASH || opt_algo == ALGO_NEBHASH)
+	if (!opt_extranonce || opt_algo == ALGO_PEARLHASH || opt_algo == ALGO_NEBHASH || opt_algo == ALGO_HOOSAT)
 		goto out;
 
 	// subscribe to extranonce (optional)
@@ -2347,6 +2543,8 @@ static bool stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	bool has_eqpay_roots = (opt_algo == ALGO_YESPOWEREQPAY)
 	                       && (json_array_size(params) == 10);
 
+	if (opt_algo == ALGO_HOOSAT)
+		return hoosat_stratum_notify(sctx, params);
 	// KawPoW-family pools push mining.set_target (which otherwise flips
 	// is_equihash), so route their notify before the is_equihash branch.
 	if (opt_algo == ALGO_XHASH) {
@@ -2841,6 +3039,15 @@ bool stratum_handle_method(struct stratum_ctx *sctx, const char *s)
 	json_error_t err;
 	const char *method;
 	bool ret = false;
+	char *quoted = NULL;
+
+	/* htn-stratum-bridge sends the pre-PoW hash as four u64 JSON numbers, which our
+	 * jansson rejects above 2^63: quote them first, exactly. */
+	if (opt_algo == ALGO_HOOSAT) {
+		quoted = hoosat_quote_big_ints(s);
+		if (!quoted) return false;
+		s = quoted;
+	}
 
 	val = JSON_LOADS(s, &err);
 	if (!val) {
@@ -2904,6 +3111,12 @@ bool stratum_handle_method(struct stratum_ctx *sctx, const char *s)
 			goto out;
 		}
 	}
+	// The Hoosat bridge can send this without the "mining." prefix.
+	if (opt_algo == ALGO_HOOSAT &&
+	    (!strcasecmp(method, "set_extranonce") || !strcasecmp(method, "mining.set_extranonce"))) {
+		ret = hoosat_set_extranonce(sctx, params);
+		goto out;
+	}
 	if (!strcasecmp(method, "mining.set_extranonce")) {
 		ret = stratum_parse_extranonce(sctx, params, 0);
 		goto out;
@@ -2945,6 +3158,7 @@ bool stratum_handle_method(struct stratum_ctx *sctx, const char *s)
 out:
 	if (val)
 		json_decref(val);
+	free(quoted);
 
 	return ret;
 }

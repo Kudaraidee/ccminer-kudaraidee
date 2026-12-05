@@ -70,6 +70,7 @@ its command line interface and options.
                           hmq1725 / hmq17     HMQ1725 (Doubloons / Espers)
                           homescrypt          HomeScrypt v1.2 (Lumenite)
                           hoohash / pepepow   HoohashV110 (PEPEPOW)
+                          hoosat / htn        HoohashV110 (Hoosat Network)
                           hsr / hshare        HShare / HSR (X13 + SM3)
                           jackpot             JHA v8
                           jha                 JHA
@@ -123,7 +124,7 @@ its command line interface and options.
                           vanilla             Blake256-8 (VNL)
                           veltor              Veltor (Thorsriddle + Streebog)
                           verthash            Verthash (Vertcoin)
-                          verus / verushash   VerusHash 2.2 (Verus, PBaaS)
+                          verus / verushash   VerusHash 2.2/2.3 (Verus, PBaaS)
                           whirlcoin           Old Whirlcoin (Whirlpool)
                           whirlpool           Whirlpool
                           whirlpoolx          WhirlpoolX

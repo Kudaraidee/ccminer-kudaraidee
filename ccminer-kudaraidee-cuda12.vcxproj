@@ -297,6 +297,7 @@
     <ClInclude Include="algos\verus\verus_host.h" />
     <ClInclude Include="algos\verus\verus_portable.h" />
     <ClInclude Include="algos\verus\verus_warp.cuh" />
+    <ClInclude Include="algos\hoohash\hoosat_ref.h" />
     <ClInclude Include="algos\verus\verus-kat.h" />
     <ClInclude Include="algos\verus\haraka.h" />
     <ClInclude Include="algos\verus\haraka_portable.h" />

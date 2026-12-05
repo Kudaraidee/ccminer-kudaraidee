@@ -1,4 +1,4 @@
-// Real-block known-answer vector for VerusHash 2.2.
+// Known-answer vectors for VerusHash 2.2 (a real block) and 2.3.
 //
 // Verus mainnet block 4174000, byte-for-byte as the chain serializes it: the
 // 140-byte header, the 3-byte CompactSize and the 1344-byte solution. For a
@@ -159,5 +159,28 @@ static const uint8_t verus_kat_half[32] = {
    0x43,0xab,0xd3,0x43,0x66,0x8d,0x13,0xe4
 };
 #define VERUS_KAT_KEY_FNV 0xa6ba41a5be429949ULL
+
+/* The two vectors below are digests from VerusCoin v1.3.0 (ae2cf3493),
+ * CVerusHashV2::Write + Finalize2b over the canonical preimage. */
+
+/* 2.2 key store order. The block above is a clhash fixed point (every round
+ * has prand == prandex), so it cannot tell the store order of cases 0xc and
+ * 0x10 apart. Same block with nTime + 1 and nonce bytes [11..14] = 2124 LE,
+ * solution version 8. */
+#define VERUS_KAT_ORDER_NONCE 2124
+static const uint8_t verus_kat_order_hash[32] = {
+   0x98,0xe6,0xc9,0x18,0xa8,0x50,0xc1,0xb4,0x28,0x07,0x91,0x84,
+   0xb6,0xb6,0x71,0x61,0x70,0x39,0x61,0xff,0xab,0x3f,0x1c,0x59,
+   0x37,0x98,0xb6,0x34,0x59,0xbb,0xda,0xf6
+};
+
+/* VerusHash 2.3: the same block with solution version 9. Synthetic until a
+ * mainnet v9 block exists (activation 1796410800, Fri 4 Dec 2026 19:00 UTC). */
+#define VERUS_KAT_V23_VERSION 9
+static const uint8_t verus_kat_v23_hash[32] = {
+   0x6a,0xc9,0x50,0xcd,0x75,0xaf,0xc8,0x3b,0xa6,0x46,0x66,0xc2,
+   0x5b,0x4f,0xdd,0x94,0x02,0xda,0xe1,0xc3,0x4c,0x7a,0xeb,0x21,
+   0x44,0x00,0xef,0xdb,0xde,0x8b,0x03,0x47
+};
 
 #endif  /* VERUS_KAT_H */

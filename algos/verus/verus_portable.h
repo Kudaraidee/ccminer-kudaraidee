@@ -1,4 +1,4 @@
-/* VerusHash 2.2 per-nonce path in portable integer code, __host__ __device__.
+/* VerusHash 2.2 / 2.3 per-nonce path in portable integer code, __host__ __device__.
  *
  * Same function as verus_host_hash() (AES-NI + PCLMUL + FixKey), without x86
  * intrinsics, so one source runs on the host and on the GPU.
@@ -275,6 +275,7 @@ VP_HD vp128 vp_loadw(const uint32_t *p)
 }
 VP_HD vp128 vp_loadv(const uint32_t *p, const vp128 *) { return vp_loadw(p); }
 VP_HD vp128 vp_mod_v(int64_t d, int32_t dv, const vp128 *) { return vp_modulo(d, dv); }
+VP_HD vp128 vp_const_v(uint64_t lo, uint64_t hi, const vp128 *) { return vp_make(lo, hi); }
 VP_HD vp128 vp_gather(vp128 v) { return v; }
 
 /* lets a __host__ __device__ template call the warp path's __device__-only
@@ -421,12 +422,12 @@ VP_HD void vp_aes2_mix2(vp128 &s0, vp128 &s1, const KEY *o, uint32_t base,
 #define VP_AES2_MIX2(s0, s1, base, off) vp_aes2_mix2(s0, s1, o, (base), (off), T0, st)
 
 /* ------------------------------------------------------------------------- */
-/* verusclhashv2_2                                                            */
+/* verusclhashv2_2, and verusclhashv2_3 with V23                             */
 /* ------------------------------------------------------------------------- */
 VP_TPL
-template <class KEY>
+template <bool V23 = false, class KEY>
 VP_HD uint64_t vp_clhash(KEY *o, const uint32_t cb[16], const uint32_t *T0,
-                         vp_stats *st)
+                         vp_stats *st, const typename KEY::V *cqj = 0)
 {
 	typedef typename KEY::V V;
 	const V *tag = 0;
@@ -434,11 +435,14 @@ VP_HD uint64_t vp_clhash(KEY *o, const uint32_t cb[16], const uint32_t *T0,
 	            b2 = vp_loadv(cb + 8, tag), b3 = vp_loadv(cb + 12, tag);
 	/* pbuf_copy[4] = { b0^b2, b1^b3, b2, b3 } */
 	const V pc0 = vp_xor(b0, b2), pc1 = vp_xor(b1, b3);
+	/* 2.3: pbuf_copy[0] ^ pbuf_copy[3], pbuf_copy[1] ^ pbuf_copy[2] */
+	const V x03 = vp_xor(pc0, b3), x12 = vp_xor(pc1, b2);
 
 	/* cases 4, 8 and 0xc (odd) multiply an unchanged pbuf entry by itself:
-	 * those 4 products are computed once per hash */
-	const V cq0 = vp_clmul_x10(pc0), cq1 = vp_clmul_x10(pc1),
-	        cq2 = vp_clmul_x10(b2),  cq3 = vp_clmul_x10(b3);
+	 * those 4 products are computed once per hash. Only b2 carries the nonce,
+	 * so cq1 and cq3 may come per job in cqj (cqj[0] = cq1, cqj[1] = cq3). */
+	const V cq0 = vp_clmul_x10(pc0), cq2 = vp_clmul_x10(b2);
+	const V cq1 = cqj ? cqj[0] : vp_clmul_x10(pc1), cq3 = cqj ? cqj[1] : vp_clmul_x10(b3);
 #define VP_CQ(k) VP_SEL4(k, cq0, cq1, cq2, cq3)
 
 	V acc = o->rd(VP_KEY_MASK + 2, st);    /* slot 513 */
@@ -527,12 +531,13 @@ VP_HD uint64_t vp_clhash(KEY *o, const uint32_t cb[16], const uint32_t *T0,
 				const V tempb2 = vp_xor(vp_mulhrs(acc, temp12), temp12);
 				wi1 = prand_idx; wv1 = tempb2;
 			} else {
+				/* prandex first, as the daemon does (matters on prand == prandex) */
 #if defined(VP_FAULT_STORE_ORDER)
-				wi0 = prandex_idx; wv0 = tempa2;
-				wi1 = prand_idx; wv1 = kprandex;
-#else
 				wi0 = prand_idx; wv0 = kprandex;
 				wi1 = prandex_idx; wv1 = tempa2;
+#else
+				wi0 = prandex_idx; wv0 = tempa2;
+				wi1 = prand_idx; wv1 = kprandex;
 #endif
 				acc = vp_xor(pb0, acc);
 			}
@@ -547,8 +552,14 @@ VP_HD uint64_t vp_clhash(KEY *o, const uint32_t cb[16], const uint32_t *T0,
 			acc = vp_xor(temp2, vp_xor(temp1, acc));
 			const V tempa1 = kprand;
 			const V tempa2 = vp_mulhrs(acc, tempa1);
+			/* prandex first, as in case 0xc */
+#if defined(VP_FAULT_STORE_ORDER)
 			wi0 = prand_idx; wv0 = kprandex;
 			wi1 = prandex_idx; wv1 = vp_xor(tempa1, tempa2);
+#else
+			wi0 = prandex_idx; wv0 = vp_xor(tempa1, tempa2);
+			wi1 = prand_idx; wv1 = kprandex;
+#endif
 			break;
 		}
 		case 0x14: {
@@ -622,6 +633,25 @@ VP_HD uint64_t vp_clhash(KEY *o, const uint32_t cb[16], const uint32_t *T0,
 		}
 		}
 		vp_wr2(o, wi0, wv0, wi1, wv1, st);
+
+		if (V23) {
+			/* VerusHash 2.3 step. Each case stores prand and prandex once, so
+			 * stored(prand) ^ stored(prandex) = wv0 ^ wv1 (0 on one slot).
+			 * p ^ qx and q ^ px are x03 and x12 in some order. */
+			const bool outer = ip == 0 || ip == 3;
+			const V pxq = outer ? x03 : x12;
+			const V qxp = outer ? x12 : x03;
+#if defined(VP_FAULT_V23_PRESTORE)
+			const V kk = vp_xor(kprand, kprandex);
+#else
+			const V kk = prand_idx == prandex_idx ? vp_xor(wv0, wv0) : vp_xor(wv0, wv1);
+#endif
+			const V rcst = vp_const_v((uint64_t)i + 1, ~0ULL, tag);
+			const V clp = vp_clmul_x10(vp_xor(pxq, kk));
+			const V p2  = vp_xor(vp_xor(pb0, clp), rcst);
+			const V clq = vp_clmul_x10(vp_xor(qxp, p2));
+			acc = vp_xor(acc, vp_xor(vp_xor(clp, clq), rcst));
+		}
 	}
 	VP_STAT(st, if (o->dirty() > st->ovl_max) st->ovl_max = o->dirty());
 	return vp_finalize(acc);
@@ -747,11 +777,11 @@ VP_HD void vp_hash_tail(uint8_t out[32], int full, uint32_t cb[16], uint64_t int
 }
 
 VP_TPL
-template <class KEY>
+template <bool V23 = false, class KEY>
 VP_HD uint64_t vp_hash_cb(uint8_t out[32], int full, uint32_t cb[16], KEY *o,
                           const uint32_t *T0, vp_stats *st)
 {
-	const uint64_t inter = vp_clhash(o, cb, T0, st);
+	const uint64_t inter = vp_clhash<V23>(o, cb, T0, st);
 	vp_hash_tail(out, full, cb, inter, o, T0, st);
 	return inter;
 }
@@ -761,7 +791,7 @@ VP_HD uint64_t vp_hash_cb(uint8_t out[32], int full, uint32_t cb[16], KEY *o,
  * the last 15 preimage bytes.                                                 */
 /* ------------------------------------------------------------------------- */
 VP_TPL
-template <class KEY>
+template <bool V23 = false, class KEY>
 VP_HD uint64_t vp_hash(uint8_t out[32], int full, const uint8_t half[64],
                        const uint8_t nonce15[15], KEY *o, const uint32_t *T0,
                        vp_stats *st)
@@ -777,7 +807,7 @@ VP_HD uint64_t vp_hash(uint8_t out[32], int full, const uint8_t half[64],
 		}
 		cb[k] = w;
 	}
-	return vp_hash_cb(out, full, cb, o, T0, st);
+	return vp_hash_cb<V23>(out, full, cb, o, T0, st);
 }
 
 /* Host only: the AES T0 table, derived from the field definition. */

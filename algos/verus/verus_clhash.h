@@ -43,6 +43,9 @@ extern "C" {
 
 uint64_t verusclhashv2_2(void * random, const unsigned char buf[64], uint64_t keyMask, uint32_t *fixrand, uint32_t *fixrandex,
 	u128 *g_prand, u128 *g_prandex);
+/* EDIT (ccminer-tpfuemp): VerusHash 2.3, solution version >= 9 */
+uint64_t verusclhashv2_3(void * random, const unsigned char buf[64], uint64_t keyMask, uint32_t *fixrand, uint32_t *fixrandex,
+	u128 *g_prand, u128 *g_prandex);
 
 __m128i  lazyLengthHash(uint64_t keylength, uint64_t length);
 uint64_t precompReduction64(__m128i A);

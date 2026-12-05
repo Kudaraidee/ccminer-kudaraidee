@@ -58,10 +58,18 @@ uint64_t precompReduction64(__m128i A) {
 	return _mm_cvtsi128_si64(precompReduction64_si128(A));
 }
 
-__m128i __verusclmulwithoutreduction64alignedrepeatv2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask,
-	uint32_t *fixrand, uint32_t *fixrandex, u128 *g_prand, u128 *g_prandex)
+/* EDIT (ccminer-tpfuemp): one loop for 2.2 and 2.3, inlined per version */
+#if defined(_MSC_VER)
+#define VCL_INLINE static __forceinline
+#else
+#define VCL_INLINE static inline __attribute__((always_inline))
+#endif
+VCL_INLINE __m128i verusclmul_loop(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask,
+	uint32_t *fixrand, uint32_t *fixrandex, u128 *g_prand, u128 *g_prandex, const bool v23)
 {
 	const __m128i pbuf_copy[4] = { _mm_xor_si128(buf[0], buf[2]), _mm_xor_si128(buf[1], buf[3]), buf[2], buf[3] };
+	const __m128i x03 = _mm_xor_si128(pbuf_copy[0], pbuf_copy[3]);
+	const __m128i x12 = _mm_xor_si128(pbuf_copy[1], pbuf_copy[2]);
 
 	// divide key mask by 16 from bytes to __m128i
 	//keyMask >>= 4;
@@ -84,10 +92,18 @@ __m128i __verusclmulwithoutreduction64alignedrepeatv2_2(__m128i *randomsource, c
 
 uint64_t verusclhashv2_2(void * random, const unsigned char buf[64], uint64_t keyMask, uint32_t *fixrand, uint32_t *fixrandex,
 	u128 *g_prand, u128 *g_prandex) {
-	__m128i  acc = __verusclmulwithoutreduction64alignedrepeatv2_2((__m128i *)random, (const __m128i *)buf, 511, fixrand, fixrandex, g_prand, g_prandex);
+	__m128i  acc = verusclmul_loop((__m128i *)random, (const __m128i *)buf, 511, fixrand, fixrandex, g_prand, g_prandex, false);
 	acc = _mm_xor_si128(acc, lazyLengthHash(1024, 64));
 
 
+	return precompReduction64(acc);
+}
+
+/* EDIT (ccminer-tpfuemp): VerusHash 2.3, solution version >= 9 */
+uint64_t verusclhashv2_3(void * random, const unsigned char buf[64], uint64_t keyMask, uint32_t *fixrand, uint32_t *fixrandex,
+	u128 *g_prand, u128 *g_prandex) {
+	__m128i  acc = verusclmul_loop((__m128i *)random, (const __m128i *)buf, 511, fixrand, fixrandex, g_prand, g_prandex, true);
+	acc = _mm_xor_si128(acc, lazyLengthHash(1024, 64));
 	return precompReduction64(acc);
 }
 

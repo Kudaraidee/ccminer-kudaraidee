@@ -1,7 +1,7 @@
 /* EDIT (ccminer-kudaraidee): one iteration of the verusclhashv2_2 32-round loop,
  * included inside the loop in verus_clhash.c (no include guard). The includer
  * supplies these locals:
- *   acc randomsource keyMask pbuf_copy fixrand fixrandex g_prand g_prandex i */
+ *   acc randomsource keyMask pbuf_copy fixrand fixrandex g_prand g_prandex i, plus v23 x03 x12 for VerusHash 2.3 */
 
 		const uint64_t selector = _mm_cvtsi128_si64(acc);
 
@@ -141,8 +141,10 @@
 			}
 			else
 			{
-				_mm_store_si128(prand, kprandex);
+				/* EDIT (ccminer-tpfuemp): prandex first, as the daemon does;
+				 * it matters when prand == prandex */
 				_mm_store_si128(prandex, tempa2);
+				_mm_store_si128(prand, kprandex);
 				acc = _mm_xor_si128(pb0, acc);
 			}
 			break;
@@ -170,8 +172,9 @@
 			const __m128i tempa1 = kprand;
 			const __m128i tempa2 = _mm_mulhrs_epi16(acc, tempa1);
 
-			_mm_store_si128(prand, kprandex);
+			/* EDIT (ccminer-tpfuemp): prandex first, as in case 0xc */
 			_mm_store_si128(prandex, _mm_xor_si128(tempa1, tempa2));
+			_mm_store_si128(prand, kprandex);
 
 			break;
 		}
@@ -275,5 +278,25 @@
 			//	_mm_store_si128(prandex, tempb2);
 			break;
 		}
+		}
+
+		/* EDIT (ccminer-tpfuemp): VerusHash 2.3 step, over the values this
+		 * round stored. p^qx and q^px are x03 and x12 in some order. */
+		if (v23)
+		{
+			const uint64_t pi = selector & 3;
+			const bool outer = (pi == 0) | (pi == 3);
+			const __m128i pxq = outer ? x03 : x12;
+			const __m128i qxp = outer ? x12 : x03;
+			const __m128i p = _mm_load_si128(pbuf_copy + pi);
+			const __m128i rcst = _mm_set_epi64x(-1, i + 1);
+
+			const __m128i addp = _mm_xor_si128(pxq,
+				_mm_xor_si128(_mm_load_si128(prand), _mm_load_si128(prandex)));
+			const __m128i clp = _mm_clmulepi64_si128(addp, addp, 0x10);
+			const __m128i p2 = _mm_xor_si128(_mm_xor_si128(p, clp), rcst);
+			const __m128i addq = _mm_xor_si128(qxp, p2);
+			const __m128i clq = _mm_clmulepi64_si128(addq, addq, 0x10);
+			acc = _mm_xor_si128(acc, _mm_xor_si128(_mm_xor_si128(clp, clq), rcst));
 		}
 	

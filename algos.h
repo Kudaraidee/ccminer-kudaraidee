@@ -129,6 +129,7 @@ enum sha_algos {
 	ALGO_NEBHASH,
 	ALGO_XHASH,
 	ALGO_PROGPOWZ,
+	ALGO_HOOSAT,
 	ALGO_AUTO,
 	ALGO_COUNT
 };
@@ -279,6 +280,7 @@ static const char *algo_names[] = {
 	"nebhash",
 	"xhash",
 	"progpowz",
+	"hoosat",
 	"auto", /* reserved for multi algo */
 	""
 };
@@ -332,6 +334,8 @@ static inline int algo_to_int(char* arg)
 			i = ALGO_VERUS;
 		else if (!strcasecmp("pepepow", arg))
 			i = ALGO_HOOHASH;
+		else if (!strcasecmp("htn", arg))
+			i = ALGO_HOOSAT;
 		else if (!strcasecmp("gr", arg))
 			i = ALGO_GHOSTRIDER;
 		else if (!strcasecmp("sha3-256t", arg))

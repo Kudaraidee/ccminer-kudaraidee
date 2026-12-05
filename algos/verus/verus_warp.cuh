@@ -1,4 +1,4 @@
-/* VerusHash 2.2: one hash per WARP. Device only.
+/* VerusHash 2.2 / 2.3: one hash per WARP. Device only.
  *
  * Why a warp: with 32 independent hashes a warp would run every one of the 8
  * data-dependent cases each iteration. With one hash per warp all branches are
@@ -92,6 +92,14 @@ __device__ __forceinline__ vl vp_mod_v(int64_t d, int32_t dv, const vl *)
 	return vl_make(vw_q() == 0 ? m : 0);
 }
 
+/* a constant 128-bit value, this lane's word */
+__device__ __forceinline__ vl vp_const_v(uint64_t lo, uint64_t hi, const vl *)
+{
+	const uint32_t q = vw_q();
+	const uint64_t h = q & 2 ? hi : lo;
+	return vl_make(q & 1 ? (uint32_t)(h >> 32) : (uint32_t)h);
+}
+
 __device__ __forceinline__ uint64_t vp_finalize(vl acc) { return vp_finalize(vp_gather(acc)); }
 
 __device__ __forceinline__ vl vp_mulhrs(vl a, vl b) { return vl_make(vp_mulhrs_w(a.w, b.w)); }
@@ -159,9 +167,13 @@ __device__ __forceinline__ vl vp_clmul_x10(vl x)
 	for (int t = 0; t < 8; t++) {
 #if defined(VW_CLMUL_MASK)
 		w ^= (uint32_t)(X >> (7 - t)) & (0u - ((mb >> t) & 1));
-#else
-		/* predicated xor, cheaper than building a mask */
+#elif defined(VW_CLMUL_IF)
 		if (mb & (1u << t)) w ^= (uint32_t)(X >> (7 - t));
+#else
+		/* predicated xor in PTX: written as a plain if, the compiler builds a
+		 * sign mask per bit instead (two more instructions) */
+		asm("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %2, 0;\n\t@p xor.b32 %0, %0, %1;\n\t}"
+		    : "+r"(w) : "r"((uint32_t)(X >> (7 - t))), "r"(mb & (1u << t)));
 #endif
 	}
 	w ^= __shfl_xor_sync(VW_FULL, w, 4);

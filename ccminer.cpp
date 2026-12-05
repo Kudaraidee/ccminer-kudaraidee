@@ -328,6 +328,7 @@ Options:\n\
 			hmq1725		Doubloons / Espers\n\
 			homescrypt	HomeScrypt v1.2 (Lumenite)\n\
 			hoohash		HoohashV110 (PEPEPOW)\n\
+			hoosat		HoohashV110 (Hoosat HTN), alias htn\n\
 			hsr		Hshare / HSR (X13 SM3)\n\
 			jackpot		JHA v8\n\
 			jha		JHA (Jackpothash)\n\
@@ -384,7 +385,7 @@ Options:\n\
 			vanilla		Blake256-8 (VNL)\n\
 			veltor		Thorsriddle streebog\n\
 			verthash	Verthash (Vertcoin)\n\
-			verus		VerusHash 2.2 (Verus, PBaaS), alias verushash\n\
+			verus		VerusHash 2.2/2.3 (Verus, PBaaS), alias verushash\n\
 			whirlcoin	Old Whirlcoin (Whirlpool algo)\n\
 			whirlpool	Whirlpool algo\n\
 			whirlpoolx	WhirlpoolX\n\
@@ -1208,7 +1209,9 @@ static bool submit_upstream_work(CURL *curl, struct work *work)
 
 	/* discard if a newer block was received */
 	stale_work = work->height && work->height < g_work.height;
-	if (have_stratum && !stale_work && !opt_submit_stale && opt_algo != ALGO_ZR5 && opt_algo != ALGO_SCRYPT_JANE) {
+	/* Hoosat bridges accept shares for recent jobs as well as the current one. */
+	if (have_stratum && !stale_work && !opt_submit_stale && opt_algo != ALGO_ZR5 && opt_algo != ALGO_SCRYPT_JANE &&
+	    opt_algo != ALGO_HOOSAT) {
 		pthread_mutex_lock(&g_work_lock);
 		if (strlen(work->job_id + 8))
 			stale_work = strncmp(work->job_id + 8, g_work.job_id + 8, sizeof(g_work.job_id) - 8);
@@ -1267,6 +1270,29 @@ static bool submit_upstream_work(CURL *curl, struct work *work)
 				"\"%s\", \"%s\", \"%s\"], \"id\":%u}",
 				pool->user, work->job_id + 8, noncestr, sub_id);
 			free(noncestr);
+			gettimeofday(&stratum.tv_submit, NULL);
+			if (unlikely(!stratum_send_line(&stratum, s))) {
+				applog(LOG_ERR, "submit_upstream_work stratum_send_line failed");
+				return false;
+			}
+			stratum.job.shares_count++;
+			return true;
+		}
+
+		// Hoosat (htn-stratum-bridge): mining.submit [user, job_id, nonce, pow_hash].
+		// The nonce is the full 64-bit value (extranonce included) as 16 hex digits; the
+		// bridge recomputes the PoW and drops the share unless pow_hash (the 32 output
+		// bytes in hash order, not reversed) equals it.
+		if (opt_algo == ALGO_HOOSAT) {
+			char noncestr[17];
+			snprintf(noncestr, sizeof(noncestr), "%016llx", (unsigned long long)work->kawpow_nonce);
+			char *powstr = bin2hex(work->kawpow_mix, 32);
+			stratum.sharediff = work->sharediff[idnonce];
+			submit_id_remember(sub_id, stratum.sharediff);
+			snprintf(s, sizeof(s), "{\"method\": \"mining.submit\", \"params\": ["
+				"\"%s\", \"%s\", \"%s\", \"%s\"], \"id\":%u}",
+				pool->user, work->job_id + 8, noncestr, powstr, sub_id);
+			free(powstr);
 			gettimeofday(&stratum.tv_submit, NULL);
 			if (unlikely(!stratum_send_line(&stratum, s))) {
 				applog(LOG_ERR, "submit_upstream_work stratum_send_line failed");
@@ -2144,6 +2170,7 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 		case ALGO_MERAKI:
 		case ALGO_PROGPOWZ:
 		case ALGO_XHASH:
+		case ALGO_HOOSAT:
 			// getwork over stratum / pool-supplied midstate, no merkle to generate
 			break;
 #ifdef WITH_HEAVY_ALGO
@@ -2295,6 +2322,14 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 		work->data[17] = sctx->job.veil_ntime;        // for debug/diff display only
 		work->data[18] = le32dec(sctx->job.nbits);    // for calc_network_diff only
 		work->data[19] = 0;                           // nonce_lo cursor
+	} else if (opt_algo == ALGO_HOOSAT) {
+		// Hoosat: the pool's pre-PoW hash + timestamp; scanhash keeps its own 64-bit
+		// cursor under the extranonce (see algos/hoohash/hoohash.cu).
+		memcpy(work->kawpow_header, sctx->job.kawpow_header, 32);
+		work->hoosat_ts = sctx->job.hoosat_ts;
+		work->xhash_prefix = sctx->job.xhash_prefix;
+		work->xhash_prefix_len = sctx->job.xhash_prefix_len;
+		work->data[19] = 0;
 	} else if (is_progpow_algo(opt_algo)) {
 		// KawPoW/XHash family: pool supplies the finished header_hash + 256-bit
 		// target; no header to assemble. ProgPoW uses height/period, XHash uses
@@ -2445,6 +2480,11 @@ header_done:
 			// miner. Without it the pool target lands harder than the network
 			// target and the miner submits almost nothing.
 			work_set_target(work, sctx->job.diff / (65536.0 * opt_difficulty));
+			break;
+		case ALGO_HOOSAT:
+			// htn-stratum-bridge: share target = 2^224 / diff, PoW read little-endian
+			hoosat_diff_to_target(work->target, sctx->job.diff / opt_difficulty);
+			work->targetdiff = sctx->job.diff / opt_difficulty;
 			break;
 		case ALGO_KECCAK:
 		case ALGO_LYRA2:
@@ -2786,6 +2826,16 @@ static void *miner_thread(void *userdata)
 			}
 		}
 
+		else if (opt_algo == ALGO_HOOSAT &&
+		         (strcmp(work.job_id, g_work.job_id) ||
+		          memcmp(work.kawpow_header, g_work.kawpow_header, 32) ||
+		          work.hoosat_ts != g_work.hoosat_ts ||
+		          memcmp(work.target, g_work.target, sizeof(work.target)) ||
+		          work.xhash_prefix != g_work.xhash_prefix ||
+		          work.xhash_prefix_len != g_work.xhash_prefix_len)) {
+			memcpy(&work, &g_work, sizeof(struct work));
+		}
+
 		else if ((opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ) &&
 		         (strcmp(work.job_id, g_work.job_id) || !work.is_kawpow ||
 		          work.height != g_work.height ||
@@ -2912,13 +2962,13 @@ static void *miner_thread(void *userdata)
 		else if (opt_algo == ALGO_DECRED) nodata_check_oft = 4; // testnet ver is 0
 		else if (opt_algo == ALGO_SHA256D || opt_algo == ALGO_SHA256T || opt_algo == ALGO_SHA256CSM || opt_algo == ALGO_SHA512256D)
 			nodata_check_oft = 17; // ntime; zpool sha256 jobs carry block version 0
-		else if (opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ)
-			nodata_check_oft = 0;  // unused: XHash jobs live in kawpow_* fields
 		else if (is_progpow_algo(opt_algo))
 			nodata_check_oft = 18; // nbits; ProgPoW jobs carry no header/version word
 		else nodata_check_oft = 0;
-		const bool job_ready = opt_algo == ALGO_XHASH ||
-			(opt_algo == ALGO_PROGPOWZ ? work.is_kawpow : work.data[nodata_check_oft] != 0);
+		bool job_ready = work.data[nodata_check_oft] != 0;
+		if (opt_algo == ALGO_XHASH) job_ready = true;
+		if (opt_algo == ALGO_PROGPOWZ) job_ready = work.is_kawpow;
+		if (opt_algo == ALGO_HOOSAT) job_ready = work.job_id[0] != '\0';
 		if (have_stratum && !job_ready && !opt_benchmark) {
 			sleep(1);
 			if (!thr_id) pools[cur_pooln].wait_time += 1;
@@ -3429,6 +3479,9 @@ static void *miner_thread(void *userdata)
 		case ALGO_XHASH:
 			rc = scanhash_xhash(thr_id, &work, &hashes_done, &tv_start);
 			break;
+		case ALGO_HOOSAT:
+			rc = scanhash_hoosat(thr_id, &work, max_nonce, &hashes_done);
+			break;
 		case ALGO_SHA3D:
 			rc = scanhash_sha3d(thr_id, &work, max_nonce, &hashes_done);
 			break;
@@ -3617,7 +3670,9 @@ static void *miner_thread(void *userdata)
 		if (abort_flag)
 			break; // time to leave the mining loop...
 
-		if (work_restart[thr_id].restart)
+		/* The Hoosat bridge keeps recent jobs and can accept their shares
+		 * after a new job interrupts this scan. */
+		if (work_restart[thr_id].restart && !(opt_algo == ALGO_HOOSAT && rc > 0))
 			continue;
 
 		/* record scanhash elapsed time */
@@ -4116,7 +4171,13 @@ wait_stratum_url:
 		     (opt_algo == ALGO_PROGPOWZ &&
 		      (stratum.job.height != g_work.height ||
 		       memcmp(stratum.job.kawpow_seed, g_work.kawpow_seed, 32) ||
-		       memcmp(stratum.job.kawpow_target, g_work.kawpow_target, 32))))) {
+		       memcmp(stratum.job.kawpow_target, g_work.kawpow_target, 32))) ||
+	     (opt_algo == ALGO_HOOSAT &&
+	      (stratum.job.hoosat_ts != g_work.hoosat_ts ||
+	       memcmp(stratum.job.kawpow_header, g_work.kawpow_header, 32) ||
+	       stratum.job.xhash_prefix != g_work.xhash_prefix ||
+	       stratum.job.xhash_prefix_len != g_work.xhash_prefix_len ||
+	       stratum.job.diff / opt_difficulty != g_work.targetdiff)))) {
 			pthread_mutex_lock(&g_work_lock);
 			if (stratum_gen_work(&stratum, &g_work))
 				g_work_time = time(NULL);

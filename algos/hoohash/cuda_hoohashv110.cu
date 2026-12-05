@@ -24,6 +24,12 @@ __device__ double d_hoo_matrix_div[64][64];
 // matdiv * v for every nibble value v: the cheap step's addend.
 __device__ double d_hoo_tab[16 * 4096];
 
+// HTN (Hoosat): the pool's pre-PoW hash seeds the matrix directly, and the 80-byte
+// first-pass pre-image prePow | ts | 32 zero | nonce64 has a constant first block,
+// compressed once per job on the host (c_htn_cv); the kernel finishes the 16-byte tail.
+__constant__ uint8_t  c_htn_prepow[32];
+__constant__ uint32_t c_htn_cv[8];
+
 // Generate the per-job matrix: matrixSeed = BLAKE3(header80 with nonce bytes zeroed),
 // then xoshiro-fill d_hoo_matrix. xoshiro is a sequential stream -> single thread.
 __global__ void hoohash_gen_matrix_kernel()
@@ -48,9 +54,26 @@ __global__ void hoohash_tab_kernel()
 	for (int v = 0; v < 16; v++) d_hoo_tab[v * 4096 + k] = md * (double)v;
 }
 
+__global__ void hoosat_gen_matrix_kernel()
+{
+	if (blockIdx.x == 0 && threadIdx.x == 0)
+	{
+		uint8_t seed[32];
+		#pragma unroll
+		for (int i = 0; i < 32; i++) seed[i] = c_htn_prepow[i];
+		hoo_generateMatrix(seed, d_hoo_matrix, d_hoo_matrix_div);
+	}
+}
+
 static void hoohash_gen_all(void)
 {
 	hoohash_gen_matrix_kernel<<<1, 1>>>();
+	hoohash_tab_kernel<<<64, 64>>>();
+}
+
+static void hoosat_gen_all(void)
+{
+	hoosat_gen_matrix_kernel<<<1, 1>>>();
 	hoohash_tab_kernel<<<64, 64>>>();
 }
 
@@ -71,34 +94,50 @@ static __device__ __forceinline__ uint8_t hoo_nibble(const uint64_t w[4], int j)
 	return (uint8_t)((x >> (60 - 4 * (j & 15))) & 0xF);
 }
 
-// Per-nonce: firstPass = BLAKE3(full header), then the 64x64 scan. Each lane walks its own
-// (i, j) in reference order; lanes needing the transform wait and are evaluated together.
-// Digest stored BYTE-REVERSED so cuda_check_hash / fulltest (word7 = MSB) compare the
-// big-endian digest correctly. cuda_checkhash_64 strides 64-byte (16-word) slots.
-__global__ void HOOHASH_GPU_HASH_BOUNDS hoohash_gpu_hash(uint32_t threads, uint32_t startNonce, uint32_t* outputHash)
+// Per-nonce: firstPass, then the 64x64 scan. Each lane walks its own (i, j) in
+// reference order; lanes needing the transform wait and are evaluated together.
+// cuda_checkhash_64 strides 64-byte (16-word) slots and compares word 7 as the MSW:
+//  PEPEPOW: firstPass = BLAKE3(header80); the digest is big-endian, stored BYTE-REVERSED.
+//  HTN:     firstPass = BLAKE3(prePow|ts|0^32|nonce64) from the c_htn_cv midstate, nonce64 =
+//           nonceHi:(startNonce + thread); the PoW value is little-endian, stored as is.
+template <bool HTN>
+__global__ void HOOHASH_GPU_HASH_BOUNDS hoohash_gpu_hash(uint32_t threads, uint32_t startNonce, uint32_t* outputHash,
+	uint32_t nonceHi)
 {
 	const unsigned lanes = __activemask();
 	const uint32_t thread = blockDim.x * blockIdx.x + threadIdx.x;
 	const bool live = thread < threads;   // tail lanes still take part in the votes
 
-	uint8_t header[80];
-	#pragma unroll
-	for (int i = 0; i < 80; i++) header[i] = c_hoohash_header[i];
-
 	uint32_t nonce = startNonce + thread;
-	// be32enc(&edata[19], nonce): nonce stored BIG-ENDIAN at bytes 76..79.
-	header[76] = (uint8_t)(nonce >> 24);
-	header[77] = (uint8_t)(nonce >> 16);
-	header[78] = (uint8_t)(nonce >> 8);
-	header[79] = (uint8_t)(nonce);
-
 	uint8_t firstPass[32];
-	blake3_256(header, 80, firstPass);
+	double nonceMod;
+	if (HTN) {
+		// 16-byte final block: 8 zero bytes, then the nonce little-endian.
+		uint32_t m[16];
+		#pragma unroll
+		for (int k = 0; k < 16; k++) m[k] = 0;
+		m[2] = nonce;
+		m[3] = nonceHi;
+		blake3_final(c_htn_cv, m, 16, false, firstPass);
+		nonceMod = (double)(nonce & 0xFF);
+	} else {
+		uint8_t header[80];
+		#pragma unroll
+		for (int i = 0; i < 80; i++) header[i] = c_hoohash_header[i];
+
+		// be32enc(&edata[19], nonce): nonce stored BIG-ENDIAN at bytes 76..79.
+		header[76] = (uint8_t)(nonce >> 24);
+		header[77] = (uint8_t)(nonce >> 16);
+		header[78] = (uint8_t)(nonce >> 8);
+		header[79] = (uint8_t)(nonce);
+
+		blake3_256(header, 80, firstPass);
+		nonceMod = (double)(hoo_read_u32le(header + 76) & 0xFF);
+	}
 
 	uint32_t H[8];
 	for (int k = 0; k < 8; k++) H[k] = hoo_read_u32be(firstPass + k * 4);
 	const double hashXor = (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
-	const double nonceMod = (double)(hoo_read_u32le(header + 76) & 0xFF);
 	const double multiplier = 1234;
 
 	uint64_t nw[4];
@@ -150,7 +189,7 @@ __global__ void HOOHASH_GPU_HASH_BOUNDS hoohash_gpu_hash(uint32_t threads, uint3
 
 	uint8_t* out = (uint8_t*)(outputHash + thread * 16);
 	#pragma unroll
-	for (int k = 0; k < 32; k++) out[k] = digest[31 - k];
+	for (int k = 0; k < 32; k++) out[k] = HTN ? digest[k] : digest[31 - k];
 }
 
 extern "C" void hoohash_setBlock(const void* endiandata)
@@ -167,7 +206,28 @@ extern "C" void hoohash_cpu_hash(uint32_t threads, uint32_t startNonce, uint32_t
 {
 	dim3 grid((threads + tpb - 1) / tpb);
 	dim3 block(tpb);
-	hoohash_gpu_hash<<<grid, block>>>(threads, startNonce, d_hash);
+	hoohash_gpu_hash<false><<<grid, block>>>(threads, startNonce, d_hash, 0);
+}
+
+// HTN job: matrix from prePow, first-pass midstate over prePow | ts LE | 24 zero bytes.
+extern "C" void hoosat_setJob(const uint8_t prePow[32], int64_t ts)
+{
+	uint8_t blk[64];
+	memcpy(blk, prePow, 32);
+	for (int i = 0; i < 8; i++) blk[32 + i] = (uint8_t)((uint64_t)ts >> (8 * i));
+	memset(blk + 40, 0, 24);
+	uint32_t cv[8];
+	blake3_prefix(blk, 1, cv);
+	cudaMemcpyToSymbol(c_htn_prepow, prePow, 32, 0, cudaMemcpyHostToDevice);
+	cudaMemcpyToSymbol(c_htn_cv, cv, sizeof(cv), 0, cudaMemcpyHostToDevice);
+	hoosat_gen_all();
+}
+
+extern "C" void hoosat_cpu_hash(uint32_t threads, uint32_t startNonce, uint32_t nonceHi, uint32_t* d_hash, uint32_t tpb)
+{
+	dim3 grid((threads + tpb - 1) / tpb);
+	dim3 block(tpb);
+	hoohash_gpu_hash<true><<<grid, block>>>(threads, startNonce, d_hash, nonceHi);
 }
 
 // Real-block KAT (height 0x4734dd): this GPU's libdevice must match consensus libm (glibc).
@@ -194,7 +254,7 @@ static bool hoohash_kat_run(const uint8_t hdr[80], uint32_t nonce, uint8_t out_b
 	uint32_t* d_out = NULL;
 	if (cudaMalloc(&d_out, 16 * sizeof(uint32_t)) != cudaSuccess)
 		return selftest_cuda_fault();
-	hoohash_gpu_hash<<<1, 1>>>(1, nonce, d_out);
+	hoohash_gpu_hash<false><<<1, 1>>>(1, nonce, d_out, 0);
 	if (cudaDeviceSynchronize() != cudaSuccess) {
 		cudaFree(d_out);
 		return selftest_cuda_fault();
@@ -248,4 +308,63 @@ extern "C" bool hoohash_device_selftest(int thr_id)
 			" -- libdevice or host libm != consensus libm?", (int)kat_ok, (int)neg_ok, (int)cpu_ok);
 
 	return selftest_gate(thr_id, "HoohashV110", passed);
+}
+
+// ---------------------------------------------------------------------------
+// HTN self-test: HTND mainnet vector 0 (block f0e9a631...), the first of the 183
+// vectors the CPU harness checks.
+static const uint8_t hoosat_kat_prepow[32] = {
+	0x1a,0x15,0xbf,0xf2, 0x4e,0xb2,0x72,0xda, 0x4a,0xdc,0x88,0x0d, 0xba,0x1d,0xd1,0x7c,
+	0xee,0x20,0x4d,0xc1, 0x2d,0x03,0x9e,0x92, 0xe7,0x6b,0x2d,0xc7, 0x34,0xe1,0x7c,0x73
+};
+static const int64_t  hoosat_kat_ts    = 1791717730261LL;
+static const uint64_t hoosat_kat_nonce = 81001670438518223ULL;   // 0x011fc697:10b37dcf
+// The multiplication's output bytes (the 4th submit param); read little-endian they are
+// the PoW value 00000007c012c6b7...4bf3579bf5.
+static const uint8_t hoosat_kat_expected[32] = {
+	0xf5,0x9b,0x57,0xf3, 0x4b,0x7d,0x95,0x3e, 0x00,0x3e,0x00,0x28, 0x0d,0xaf,0x9a,0x9a,
+	0xfa,0xcb,0x2e,0xa7, 0xd1,0x85,0x36,0x34, 0xb7,0xc6,0x12,0xc0, 0x07,0x00,0x00,0x00
+};
+
+static bool hoosat_kat_run(const uint8_t prePow[32], int64_t ts, uint64_t nonce, uint8_t out[32])
+{
+	hoosat_setJob(prePow, ts);
+	uint32_t* d_out = NULL;
+	if (cudaMalloc(&d_out, 16 * sizeof(uint32_t)) != cudaSuccess)
+		return selftest_cuda_fault();
+	hoohash_gpu_hash<true><<<1, 1>>>(1, (uint32_t)nonce, d_out, (uint32_t)(nonce >> 32));
+	if (cudaDeviceSynchronize() != cudaSuccess) {
+		cudaFree(d_out);
+		return selftest_cuda_fault();
+	}
+	cudaError_t err = cudaMemcpy(out, d_out, 32, cudaMemcpyDeviceToHost);
+	cudaFree(d_out);
+	return err == cudaSuccess ? true : selftest_cuda_fault();
+}
+
+// The CPU reference that re-verifies every HTN candidate (hoohash.cu).
+extern "C" void hoosat_ref_pow(const uint8_t prePow[32], int64_t ts, uint64_t nonce, uint8_t out[32]);
+
+// Fail-closed: kat (GPU = mainnet vector), neg (nonce bit 32 flipped must change the
+// digest, which also exercises the high nonce word), cpu (re-verify path = vector).
+// The caller uploads its own job afterwards, so the KAT job left in the symbols is harmless.
+extern "C" bool hoosat_device_selftest(int thr_id)
+{
+	uint8_t got[32], neg[32], cpu[32];
+	bool kat_ok = false, neg_ok = false;
+
+	hoosat_ref_pow(hoosat_kat_prepow, hoosat_kat_ts, hoosat_kat_nonce, cpu);
+	const bool cpu_ok = (memcmp(cpu, hoosat_kat_expected, 32) == 0);
+
+	if (hoosat_kat_run(hoosat_kat_prepow, hoosat_kat_ts, hoosat_kat_nonce, got))
+		kat_ok = (memcmp(got, hoosat_kat_expected, 32) == 0);
+	if (hoosat_kat_run(hoosat_kat_prepow, hoosat_kat_ts, hoosat_kat_nonce ^ (1ULL << 32), neg))
+		neg_ok = (memcmp(neg, got, 32) != 0);
+
+	const bool passed = kat_ok && neg_ok && cpu_ok;
+	if (!passed)
+		gpulog(LOG_ERR, thr_id, "HoohashV110 (HTN) self-test FAILED (kat %d neg %d cpu %d)"
+			" -- libdevice or host libm != consensus libm?", (int)kat_ok, (int)neg_ok, (int)cpu_ok);
+
+	return selftest_gate(thr_id, "HoohashV110 (HTN)", passed);
 }
