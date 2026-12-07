@@ -68,6 +68,9 @@ typedef struct {
  * in layer order, residuals 0. Returns 0, or -1 for an unknown architecture. */
 int neb2_model_init(int arch, const uint8_t seed[32], neb2_model *m);
 
+/* Digest and clipped gradient from the supplied sample indices. */
+int neb2_share_digest(const neb2_model *m, const neb2_dataset *ds, const uint32_t idx[NEB_NB],
+                      int32_t *g, uint8_t digest[32], uint32_t *nclip);
 /* One share (section 4): the clipped gradient g[arch->nweights] in model order, the digest and the ticket. idx and
  * nclip may be NULL. Returns 0, or -1 when the model's architecture is unknown or memory runs out. */
 int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], int32_t *g, uint8_t digest[32],

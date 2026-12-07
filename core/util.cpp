@@ -2330,14 +2330,17 @@ static bool nebhash_json_u32(json_t *j, uint32_t *out)
 	if (!j)
 		return false;
 	if (json_is_integer(j)) {
-		*out = (uint32_t) json_integer_value(j);
+		const json_int_t v = json_integer_value(j);
+		if (v < 0 || (uint64_t)v > UINT32_MAX)
+			return false;
+		*out = (uint32_t)v;
 		return true;
 	}
 	if (json_is_string(j)) {
 		const char *s = json_string_value(j);
 		char *end = NULL;
 		unsigned long long v = strtoull(s, &end, 0);
-		if (end == s || *end)
+		if (end == s || *end || v > UINT32_MAX)
 			return false;
 		*out = (uint32_t) v;
 		return true;
@@ -2416,9 +2419,10 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	json_t *j_branch;
 	size_t branch_count, i;
 	unsigned char *branch = NULL;
-	uint32_t version, time_start, bits, tx_count, slot, expiry, height;
+	uint32_t version, time_start, bits, tx_count, slot, expiry, height, second_slot = 0;
 	struct stratum_job *job = &sctx->job;
 	unsigned char parent[32], target[32], share_target[32], shares_root[32], weights_hash[32];
+	unsigned char second_weights_hash[32] = {};
 	unsigned char cb_prefix[sizeof(job->neb_cb_prefix)], cb_suffix[sizeof(job->neb_cb_suffix)];
 
 	if (!json_is_object(j)) {
@@ -2433,6 +2437,29 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	j_branch = json_object_get(j, "branch");
 	branch_count = json_array_size(j_branch);
 
+	json_t *slots = json_object_get(j, "slots");
+	json_t *hashes = json_object_get(j, "weights_hashes");
+	const bool combined = slots || hashes;
+	if (!nebhash_json_u32(json_object_get(j, "height"), &height) ||
+	    (height >= 30420 && !combined)) {
+		applog(LOG_ERR, "Nebhash notify: missing height or combined models");
+		return false;
+	}
+	if (combined) {
+		if (json_array_size(slots) != 2 || json_array_size(hashes) != 2 ||
+		    !nebhash_json_u32(json_array_get(slots, 0), &slot) ||
+		    !nebhash_json_u32(json_array_get(slots, 1), &second_slot) ||
+		    !nebhash_json_hex(json_array_get(hashes, 0), weights_hash, sizeof(weights_hash)) ||
+		    !nebhash_json_hex(json_array_get(hashes, 1), second_weights_hash, sizeof(second_weights_hash))) {
+			applog(LOG_ERR, "Nebhash notify: expected two combined models");
+			return false;
+		}
+	} else if (!nebhash_json_u32(json_object_get(j, "slot"), &slot) ||
+	           !nebhash_json_hex(json_object_get(j, "weights_hash"), weights_hash, sizeof(weights_hash))) {
+		applog(LOG_ERR, "Nebhash notify: invalid legacy model");
+		return false;
+	}
+
 	/* job->job_id is a heap pointer here, not the fixed work->job_id buffer. */
 	if (!job_id || !*job_id || strlen(job_id) >= 64 ||
 	    !cp || (prefix_len & 1) || prefix_len / 2 > sizeof(cb_prefix) ||
@@ -2444,13 +2471,12 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	    !nebhash_json_u32(json_object_get(j, "time_start"), &time_start) ||
 	    !nebhash_json_u32(json_object_get(j, "bits"), &bits) ||
 	    !nebhash_json_u32(json_object_get(j, "tx_count"), &tx_count) ||
-	    !nebhash_json_u32(json_object_get(j, "slot"), &slot) ||
+	    slot >= 16 || second_slot >= 16 ||
 	    !nebhash_json_u32(json_object_get(j, "expiry"), &expiry) ||
 	    !nebhash_json_hex(json_object_get(j, "parent"), parent, sizeof(parent)) ||
 	    !nebhash_json_hex(json_object_get(j, "target"), target, sizeof(target)) ||
 	    !nebhash_json_hex(json_object_get(j, "share_target"), share_target, sizeof(share_target)) ||
-	    !nebhash_json_hex(json_object_get(j, "shares_root"), shares_root, sizeof(shares_root)) ||
-	    !nebhash_json_hex(json_object_get(j, "weights_hash"), weights_hash, sizeof(weights_hash))) {
+	    !nebhash_json_hex(json_object_get(j, "shares_root"), shares_root, sizeof(shares_root))) {
 		applog(LOG_ERR, "Nebhash notify: invalid job fields");
 		return false;
 	}
@@ -2489,6 +2515,9 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	job->neb_bits = bits;
 	job->neb_tx_count = tx_count;
 	job->neb_slot = (uint8_t) slot;
+	job->neb_second_slot = (uint8_t)second_slot;
+	job->neb_combined = combined;
+	memcpy(job->neb_second_weights_hash, second_weights_hash, sizeof(second_weights_hash));
 	job->neb_expiry = expiry;
 	job->neb_cb_prefix_len = prefix_len / 2;
 	job->neb_cb_suffix_len = suffix_len / 2;
@@ -2513,7 +2542,7 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	if (!job->xnonce2)
 		memset(job->neb_xnonce2, 0, sizeof(job->neb_xnonce2));
 	job->xnonce2 = job->neb_xnonce2;
-	job->height = nebhash_json_u32(json_object_get(j, "height"), &height) ? height : 0;
+	job->height = height;
 	job->clean = json_object_get(j, "clean") ? json_is_true(json_object_get(j, "clean")) : true;
 	job->diff = nebhash_target_to_diff(job->neb_scan_target);
 	job->is_nebhash = true;

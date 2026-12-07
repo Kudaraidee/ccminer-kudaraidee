@@ -11,6 +11,15 @@ pool's share target. No floating point, no DAG and no epoch regeneration.
 `-a neb` is an alias for `-a nebhash`. Both plaintext `stratum+tcp://` and TLS
 `stratum+ssl://` / `stratum+tcps://` are supported.
 
+## NEB 1.1.0
+
+Mainnet jobs starting at block **30420** name both Kepler and TESS under
+`slots` and `weights_hashes`. The miner uses the same dataset file, evaluates
+each model with its own ChaCha8 block, and hashes the ordered digests and
+attempt key into a combined ticket. GPU hits are rechecked on the CPU before
+submission. The combined path uses table scans for both models and reports
+completed combined attempts. Earlier jobs still use the single-model scan.
+
 ## Dataset
 
 The dataset is consensus-pinned. Download `neb-datasets.bin` from the NEB
@@ -100,7 +109,7 @@ project's GPLv2.
 | `mining.subscribe` | `["<user agent>", "neb-pool/1"]` → object with `session`, `extranonce1`, `extranonce2_size`, `chain_id`, `dataset_hash`. |
 | `mining.set_target` | `["<32-byte LE hex>"]` — the share threshold. |
 | `mining.set_model` | `[slot, "<weights_hash hex>", "<packed weights hex>"]`. |
-| `mining.notify` | One job object: `job_id`, `version`, `parent`, `time_start`, `bits`, `target`, `share_target`, `coinbase_prefix/suffix`, `branch`, `tx_count`, `shares_root`, `height`, `slot`, `weights_hash`, `expiry`. |
+| `mining.notify` | One job object: `job_id`, `version`, `parent`, `time_start`, `bits`, `target`, `share_target`, `coinbase_prefix/suffix`, `branch`, `tx_count`, `shares_root`, `height`, `expiry`, and either `slot` / `weights_hash` or `slots` / `weights_hashes` in combined jobs. |
 | `mining.submit` | `[login, job_id, extranonce2_hex, ntime(number), nonce(number)]`. |
 | `mining.block` | Optional pool extension, sent only after the node accepted a candidate. Params are either `["<job_id>", "<nonce>"]` or an object with `job_id`, `extranonce2`, `ntime`, `nonce`, `blockhash`, `height`. ccminer then logs `yay!!! ... solved: N`. |
 

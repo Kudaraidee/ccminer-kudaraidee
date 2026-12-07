@@ -32,11 +32,11 @@ __device__ __forceinline__ uint32_t rotl32(uint32_t x, int n) { return (x << n) 
   x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 16); x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 12); \
   x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 8);  x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 7);
 
-static __device__ void chacha8_block0(const uint32_t key[8], uint32_t out[16]) {
+static __device__ void chacha8_block(const uint32_t key[8], uint32_t out[16], uint32_t counter) {
   uint32_t s[16], x[16];
   s[0] = 0x61707865u; s[1] = 0x3320646eu; s[2] = 0x79622d32u; s[3] = 0x6b206574u;
   for (int i = 0; i < 8; i++) s[4 + i] = key[i];
-  s[12] = 0; s[13] = 0; s[14] = 0; s[15] = 0;
+  s[12] = counter; s[13] = 0; s[14] = 0; s[15] = 0;
   for (int i = 0; i < 16; i++) x[i] = s[i];
   for (int r = 0; r < 4; r++) {
     QR(0, 4, 8, 12) QR(1, 5, 9, 13) QR(2, 6, 10, 14) QR(3, 7, 11, 15)
@@ -87,9 +87,9 @@ __global__ void header_prefix(const uint32_t *header, uint32_t *cv) {
 static_assert(THREADS % 8 == 0, "the fixed lane index needs THREADS % 8 == 0");  // NT: 128 or 32
 template <int NT, bool FIXED>
 __device__ __forceinline__ void linear_layer(const uint8_t *__restrict__ rows, const uint32_t *rb, const int32_t *S,
-                                             int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
-  const int cin = P.cin[i];
-  const int xat = P.at[i] + P.cout[i];
+                                             const TPlan &plan, int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
+  const int cin = plan.cin[i];
+  const int xat = plan.at[i] + plan.cout[i];
   uint32_t acc = 0;
   for (int q = tid; q < cin; q += NT) {
     int32_t x[4];
@@ -101,7 +101,7 @@ __device__ __forceinline__ void linear_layer(const uint8_t *__restrict__ rows, c
     }
     for (int j = 0; j < nact; j++) {
       const int o = act[j];
-      const int32_t *d = S + P.sh_d[i] + 4 * o;
+      const int32_t *d = S + plan.sh_d[i] + 4 * o;
       int G = 0;
       G = __dp4a(d[0], x[0], G);
       G = __dp4a(d[1], x[1], G);
@@ -122,9 +122,9 @@ __device__ __forceinline__ void linear_layer(const uint8_t *__restrict__ rows, c
 // words the byte-load path builds. Lane of every entry: q & 7 = (2 * tid + j) & 7, two fixed accumulators.
 template <int NT>
 __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ rows, const uint32_t *rb, const int32_t *S,
-                                                   int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
-  const int cin = P.cin[i];
-  const int xat = P.at[i] + P.cout[i];
+                                                   const TPlan &plan, int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
+  const int cin = plan.cin[i];
+  const int xat = plan.at[i] + plan.cout[i];
   uint32_t acc0 = 0, acc1 = 0;
   for (int q = 2 * tid; q < cin; q += 2 * NT) {
     int32_t x0[4], x1[4];
@@ -140,7 +140,7 @@ __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ r
     }
     for (int j = 0; j < nact; j++) {
       const int o = act[j];
-      const int32_t *d = S + P.sh_d[i] + 4 * o;
+      const int32_t *d = S + plan.sh_d[i] + 4 * o;
       const int32_t d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
       int G0 = __dp4a(d0, x0[0], 0), G1 = __dp4a(d0, x1[0], 0);
       G0 = __dp4a(d1, x0[1], G0); G1 = __dp4a(d1, x1[1], G1);
@@ -167,11 +167,13 @@ __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ r
 #else
 #define NEB_TABLE_BOUNDS __launch_bounds__(NT)
 #endif
-template <int NT>
+template <int NT, int Mode = 0>
 __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, uint32_t n,
                                                         const uint32_t *__restrict__ h0, uint32_t start,
                                                         const uint32_t *__restrict__ bound, uint32_t *hits,
-                                                        uint32_t max_hits, const uint32_t *__restrict__ cv) {
+                                                        uint32_t max_hits, const uint32_t *__restrict__ cv,
+                                                        uint32_t *digests = nullptr, const TPlan *job_plan = nullptr) {
+  const TPlan &plan = Mode ? *job_plan : P;
   extern __shared__ int32_t S[];  // per linear layer: cout x 4 words of errors (inputs reloaded from rows)
   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8];
   __shared__ uint32_t wsum[8][NT / 32];
@@ -187,7 +189,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
     uint32_t k[8], u[16];
     blake3_compress(cv, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
     for (int i = 0; i < 8; i++) key[i] = k[i];
-    chacha8_block0(k, u);
+    chacha8_block(k, u, Mode == 2 ? 1 : 0);
     for (int j = 0; j < NEB_NB; j++) idx[j] = (uint32_t)(((unsigned long long)u[j] * n) >> 32);
   }
   __syncthreads();
@@ -195,29 +197,29 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   // larger table), which avoids a 64-bit multiply on every row byte load.
   uint32_t rb[NEB_NB];
 #pragma unroll
-  for (int b = 0; b < NEB_NB; b++) rb[b] = idx[b] * (uint32_t)P.row;
+  for (int b = 0; b < NEB_NB; b++) rb[b] = idx[b] * (uint32_t)plan.row;
   // Only the cout error words are staged; the cin input words are loaded once per input element and reused across
   // all outputs, so shared memory stays small. Lane sums are mod 2^32, so the loop order does not matter.
-  for (int i = 0; i < P.nlayers; i++) {
-    if (P.kind[i] != LINEAR) continue;
-    for (int o = tid; o < P.cout[i]; o += NT) {
+  for (int i = 0; i < plan.nlayers; i++) {
+    if (plan.kind[i] != LINEAR) continue;
+    for (int o = tid; o < plan.cout[i]; o += NT) {
       for (int w = 0; w < 4; w++) {
         uint32_t v = 0;
         for (int b = 0; b < 4; b++)
-          v |= (uint32_t)__ldg(&rows[rb[4 * w + b] + P.at[i] + o]) << (8 * b);
-        S[P.sh_d[i] + 4 * o + w] = (int32_t)v;
+          v |= (uint32_t)__ldg(&rows[rb[4 * w + b] + plan.at[i] + o]) << (8 * b);
+        S[plan.sh_d[i] + 4 * o + w] = (int32_t)v;
       }
     }
   }
   if (tid < NEB_NB)
-    for (int i = 0; i < P.nlayers; i++)
-      if (P.kind[i] != LINEAR && P.am[i] >= 0)
-        smask[i][tid] = __ldg((const uint32_t *)(rows + idx[tid] * (uint32_t)P.row + P.am[i]));
+    for (int i = 0; i < plan.nlayers; i++)
+      if (plan.kind[i] != LINEAR && plan.am[i] >= 0)
+        smask[i][tid] = __ldg((const uint32_t *)(rows + idx[tid] * (uint32_t)plan.row + plan.am[i]));
   __syncthreads();
-  if (tid < P.nlayers && P.kind[tid] == LINEAR) {
+  if (tid < plan.nlayers && plan.kind[tid] == LINEAR) {
     int count = 0;
-    for (int o = 0; o < P.cout[tid]; o++) {
-      const int32_t *d = S + P.sh_d[tid] + 4 * o;
+    for (int o = 0; o < plan.cout[tid]; o++) {
+      const int32_t *d = S + plan.sh_d[tid] + 4 * o;
       if ((d[0] | d[1] | d[2] | d[3]) != 0) active[tid][count++] = o;
     }
     active_count[tid] = count;
@@ -225,8 +227,8 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   // the channel masks: warps 1.. while warp 0 compacts the linear errors; a one-warp block does both in turn
   if (NT == 32 || tid >= 32) {
     const int o = NT == 32 ? tid : tid - 32;
-    for (int i = 0; i < P.nlayers; i++) {
-      if (P.kind[i] == LINEAR || P.am[i] < 0 || o >= P.cout[i]) continue;
+    for (int i = 0; i < plan.nlayers; i++) {
+      if (plan.kind[i] == LINEAR || plan.am[i] < 0 || o >= plan.cout[i]) continue;
       uint32_t m = 0;
 #pragma unroll
       for (int b = 0; b < NEB_NB; b++) m |= ((smask[i][b] >> o) & 1u) << b;
@@ -235,26 +237,26 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   }
   __syncthreads();
   uint32_t lane[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  for (int i = 0; i < P.nlayers; i++) {
+  for (int i = 0; i < plan.nlayers; i++) {
     const uint32_t base = 7919u * (uint32_t)(i + 1);
-    if (P.kind[i] == LINEAR) {
-      if ((P.cin[i] & 7) == 0 && ((P.at[i] + P.cout[i]) & 1) == 0)
-        linear_layer_pairs<NT>(rows, rb, S, i, tid, active[i], active_count[i], base, lane);
-      else if ((P.cin[i] & 7) == 0)
-        linear_layer<NT, true>(rows, rb, S, i, tid, active[i], active_count[i], base, lane);
+    if (plan.kind[i] == LINEAR) {
+      if ((plan.cin[i] & 7) == 0 && ((plan.at[i] + plan.cout[i]) & 1) == 0)
+        linear_layer_pairs<NT>(rows, rb, S, plan, i, tid, active[i], active_count[i], base, lane);
+      else if ((plan.cin[i] & 7) == 0)
+        linear_layer<NT, true>(rows, rb, S, plan, i, tid, active[i], active_count[i], base, lane);
       else
-        linear_layer<NT, false>(rows, rb, S, i, tid, active[i], active_count[i], base, lane);
+        linear_layer<NT, false>(rows, rb, S, plan, i, tid, active[i], active_count[i], base, lane);
     } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-      if (P.kind[i] == NARROW && P.am[i] >= 0 && (P.blk[i] & 7) == 0 && P.blk[i] <= 64) {
+      if (plan.kind[i] == NARROW && plan.am[i] >= 0 && (plan.blk[i] & 7) == 0 && plan.blk[i] <= 64) {
         // Pascal: one warp per channel, lane ln holds entries f, f + 1 (f = o * blk + 2 * ln), one 32-bit load per
         // sample active in the channel.
-        const int ln = tid & 31, half = P.blk[i] >> 1;
+        const int ln = tid & 31, half = plan.blk[i] >> 1;
         uint32_t acc0 = 0, acc1 = 0;
         if (ln < half) {
-          for (int o = tid >> 5; o < P.cout[i]; o += NT / 32) {
-            const int f = o * P.blk[i] + 2 * ln;
-            const uint8_t *rp = rows + P.at[i] + 2 * f;
+          for (int o = tid >> 5; o < plan.cout[i]; o += NT / 32) {
+            const int f = o * plan.blk[i] + 2 * ln;
+            const uint8_t *rp = rows + plan.at[i] + 2 * f;
             int G0 = 0, G1 = 0;
             uint32_t m = cm[i][o];
             while (m) {
@@ -264,7 +266,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
               uint32_t v[4];
 #pragma unroll
               for (int u = 0; u < 4; u++)
-                v[u] = bb[u] >= 0 ? __ldg((const uint32_t *)(rp + idx[bb[u]] * (uint32_t)P.row)) : 0u;
+                v[u] = bb[u] >= 0 ? __ldg((const uint32_t *)(rp + idx[bb[u]] * (uint32_t)plan.row)) : 0u;
 #pragma unroll
               for (int u = 0; u < 4; u++) { G0 += (int)(int16_t)(v[u] & 0xffffu); G1 += (int)v[u] >> 16; }
             }
@@ -278,18 +280,18 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         lane[(2 * ln + 1) & 7] += acc1;
       } else
 #else
-      if (P.kind[i] == NARROW && P.am[i] >= 0 && (P.blk[i] & 7) == 0 && P.blk[i] <= 128) {
+      if (plan.kind[i] == NARROW && plan.am[i] >= 0 && (plan.blk[i] & 7) == 0 && plan.blk[i] <= 128) {
         // A sample whose output channel o is inactive (no non-zero gradient in the channel's blk weights) adds exact
         // zeros there, so each channel loads only the samples active in it (cm[i][o]). A channel is blk / 4 lanes of
         // one 64-bit load each (entries f .. f + 3, f = o * blk + 4 * l), and a warp takes 32 / (blk / 4) channels
         // side by side. blk % 8 == 0 keeps the lanes (4 * l + j) & 7 fixed per thread.
-        const int ln = tid & 31, q = P.blk[i] >> 2, groups = 32 / q;
+        const int ln = tid & 31, q = plan.blk[i] >> 2, groups = 32 / q;
         const int g = ln / q, l = ln - g * q;
         uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
         if (g < groups) {
-          for (int o = (tid >> 5) * groups + g; o < P.cout[i]; o += (NT / 32) * groups) {
-            const int f = o * P.blk[i] + 4 * l;
-            const uint8_t *rp = rows + P.at[i] + 2 * f;
+          for (int o = (tid >> 5) * groups + g; o < plan.cout[i]; o += (NT / 32) * groups) {
+            const int f = o * plan.blk[i] + 4 * l;
+            const uint8_t *rp = rows + plan.at[i] + 2 * f;
             int G0 = 0, G1 = 0, G2 = 0, G3 = 0;
             uint32_t m = cm[i][o];
             while (m) {
@@ -299,7 +301,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
               uint2 v[4];
 #pragma unroll
               for (int u = 0; u < 4; u++)
-                v[u] = bb[u] >= 0 ? __ldg((const uint2 *)(rp + idx[bb[u]] * (uint32_t)P.row)) : make_uint2(0u, 0u);
+                v[u] = bb[u] >= 0 ? __ldg((const uint2 *)(rp + idx[bb[u]] * (uint32_t)plan.row)) : make_uint2(0u, 0u);
 #pragma unroll
               for (int u = 0; u < 4; u++) {
                 G0 += (int)(int16_t)(v[u].x & 0xffffu);
@@ -324,19 +326,19 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         lane[(4 * l + 3) & 7] += acc3;
       } else
 #endif
-      if (P.kind[i] == NARROW8) {
+      if (plan.kind[i] == NARROW8) {
         // Four consecutive int8 factors occupy one aligned word. Transpose the
         // bytes of four rows so each resulting word holds one factor from four
         // samples, then dp4a sums those four samples with no 16-bit truncation.
         uint32_t acc4[4] = {0, 0, 0, 0};  // lane (4 * tid + j) & 7, fixed per thread and j
-        for (int f0 = 4 * tid; f0 < P.nw[i]; f0 += 4 * NT) {
+        for (int f0 = 4 * tid; f0 < plan.nw[i]; f0 += 4 * NT) {
           int G0 = 0, G1 = 0, G2 = 0, G3 = 0;
 #pragma unroll
           for (int r = 0; r < NEB_NB; r += 4) {
-            const uint32_t p0 = __ldg((const uint32_t *)(rows + rb[r + 0] + P.at[i] + f0));
-            const uint32_t p1 = __ldg((const uint32_t *)(rows + rb[r + 1] + P.at[i] + f0));
-            const uint32_t p2 = __ldg((const uint32_t *)(rows + rb[r + 2] + P.at[i] + f0));
-            const uint32_t p3 = __ldg((const uint32_t *)(rows + rb[r + 3] + P.at[i] + f0));
+            const uint32_t p0 = __ldg((const uint32_t *)(rows + rb[r + 0] + plan.at[i] + f0));
+            const uint32_t p1 = __ldg((const uint32_t *)(rows + rb[r + 1] + plan.at[i] + f0));
+            const uint32_t p2 = __ldg((const uint32_t *)(rows + rb[r + 2] + plan.at[i] + f0));
+            const uint32_t p3 = __ldg((const uint32_t *)(rows + rb[r + 3] + plan.at[i] + f0));
             const uint32_t t0 = (p0 & 0xffu) | ((p1 & 0xffu) << 8) | ((p2 & 0xffu) << 16) | ((p3 & 0xffu) << 24);
             const uint32_t t1 = ((p0 >> 8) & 0xffu) | (((p1 >> 8) & 0xffu) << 8) | (((p2 >> 8) & 0xffu) << 16) | (((p3 >> 8) & 0xffu) << 24);
             const uint32_t t2 = ((p0 >> 16) & 0xffu) | (((p1 >> 16) & 0xffu) << 8) | (((p2 >> 16) & 0xffu) << 16) | (((p3 >> 16) & 0xffu) << 24);
@@ -350,7 +352,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
 #pragma unroll
           for (int j = 0; j < 4; j++) {
             const int f = f0 + j;
-            if (f >= P.nw[i]) break;
+            if (f >= plan.nw[i]) break;
             const int cg = G[j] < -CLIPV ? -CLIPV : (G[j] > CLIPV ? CLIPV : G[j]);
             acc4[j] += (uint32_t)cg ^ ((uint32_t)f + base);
           }
@@ -359,16 +361,16 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         for (int j = 0; j < 4; j++) lane[(4 * tid + j) & 7] += acc4[j];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
         // quads on Pascal only (slower than the pairs below on sm_86)
-      } else if (P.kind[i] == NARROW && (P.nw[i] & 3) == 0) {
+      } else if (plan.kind[i] == NARROW && (plan.nw[i] & 3) == 0) {
         // int16 factors in quads: one 64-bit load per sample brings f .. f+3 (layers and rows are 8-byte aligned,
         // 2 * f is a multiple of 8), a quarter of the loads of the per-factor gather. Sums stay 32-bit (exact).
         // f = 4 * tid + 4 * NT * k, so the lanes are (4 * tid + j) & 7: four fixed accumulators.
         uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-        for (int f = 4 * tid; f < P.nw[i]; f += 4 * NT) {
+        for (int f = 4 * tid; f < plan.nw[i]; f += 4 * NT) {
           int G0 = 0, G1 = 0, G2 = 0, G3 = 0;
 #pragma unroll
           for (int b = 0; b < NEB_NB; b++) {
-            const uint2 v = __ldg((const uint2 *)(rows + rb[b] + P.at[i] + 2 * f));
+            const uint2 v = __ldg((const uint2 *)(rows + rb[b] + plan.at[i] + 2 * f));
             G0 += (int)(int16_t)(v.x & 0xffffu);
             G1 += (int)v.x >> 16;
             G2 += (int)(int16_t)(v.y & 0xffffu);
@@ -388,16 +390,16 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         lane[(4 * tid + 2) & 7] += acc2;
         lane[(4 * tid + 3) & 7] += acc3;
 #endif
-      } else if (P.kind[i] == NARROW && (P.nw[i] & 1) == 0) {
+      } else if (plan.kind[i] == NARROW && (plan.nw[i] & 1) == 0) {
         // int16 factors in pairs: one 32-bit load per sample brings entries f and f+1 (low / high half; at, the
         // row size and 2 * f are multiples of 4), halving the loads of the gather. Sums stay 32-bit, so they are
         // exact. f = 2 * tid + 2 * NT * k, so the lanes are (2 * tid + j) & 7: two fixed accumulators.
         uint32_t acc0 = 0, acc1 = 0;
-        for (int f = 2 * tid; f < P.nw[i]; f += 2 * NT) {
+        for (int f = 2 * tid; f < plan.nw[i]; f += 2 * NT) {
           int G0 = 0, G1 = 0;
 #pragma unroll
           for (int b = 0; b < NEB_NB; b++) {
-            const uint32_t v = __ldg((const uint32_t *)(rows + rb[b] + P.at[i] + 2 * f));
+            const uint32_t v = __ldg((const uint32_t *)(rows + rb[b] + plan.at[i] + 2 * f));
             G0 += (int)(int16_t)(v & 0xffffu);
             G1 += (int)v >> 16;
           }
@@ -410,12 +412,12 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         lane[(2 * tid + 1) & 7] += acc1;
       } else {
         uint32_t acc = 0;  // lane tid & 7 for every f of this thread
-        for (int f = tid; f < P.nw[i]; f += NT) {
+        for (int f = tid; f < plan.nw[i]; f += NT) {
           int G = 0;
-          if (P.kind[i] == NARROW) {
-            for (int b = 0; b < NEB_NB; b++) G += __ldg((const int16_t *)(rows + rb[b] + P.at[i] + 2 * f));
+          if (plan.kind[i] == NARROW) {
+            for (int b = 0; b < NEB_NB; b++) G += __ldg((const int16_t *)(rows + rb[b] + plan.at[i] + 2 * f));
           } else {
-            for (int b = 0; b < NEB_NB; b++) G += __ldg((const int32_t *)(rows + rb[b] + P.at[i] + 4 * f));
+            for (int b = 0; b < NEB_NB; b++) G += __ldg((const int32_t *)(rows + rb[b] + plan.at[i] + 4 * f));
           }
           const int cg = G < -CLIPV ? -CLIPV : (G > CLIPV ? CLIPV : G);
           acc += (uint32_t)cg ^ ((uint32_t)f + base);
@@ -437,14 +439,30 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
       for (int k = 0; k < 8; k++) {
         uint32_t v = 0;
         for (int w = 0; w < NT / 32; w++) v += wsum[k][w];
-        lanes[k] = v + P.linear_zero[k];
+        lanes[k] = v + plan.linear_zero[k];
       }
     }
   }
   if (tid == 0) {
     uint32_t blk[16], t[8];
-    for (int i = 0; i < 8; i++) { blk[i] = lanes[i]; blk[8 + i] = key[i]; }
-    blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
+    if (Mode == 1) {
+      for (int i = 0; i < 8; ++i) digests[8 * blockIdx.x + i] = lanes[i];
+      return;
+    }
+    if (Mode == 2) {
+      uint32_t combined_cv[8];
+      for (int i = 0; i < 8; ++i) {
+        blk[i] = digests[8 * blockIdx.x + i];
+        blk[8 + i] = lanes[i];
+      }
+      blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START, combined_cv);
+      uint32_t tail[16] = {};
+      for (int i = 0; i < 8; ++i) tail[i] = key[i];
+      blake3_compress(combined_cv, tail, 0, 32, BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
+    } else {
+      for (int i = 0; i < 8; ++i) { blk[i] = lanes[i]; blk[8 + i] = key[i]; }
+      blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
+    }
     bool ok = true;
     for (int k = 7; k >= 0; k--) {
       if (t[k] != bound[k]) { ok = t[k] < bound[k]; break; }
@@ -479,7 +497,7 @@ __global__ void __launch_bounds__(256) sparse_kernel(const uint32_t *__restrict_
 #pragma unroll
     for (int i = 0; i < 8; i++) c[i] = __ldg(&cv[i]);
     blake3_compress(c, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
-    chacha8_block0(k, u);
+    chacha8_block(k, u, 0);
     int na = 0;
 #pragma unroll
     for (int j = 0; j < NEB_NB; j++) {
@@ -536,6 +554,8 @@ struct neb2t_scan {
   uint32_t *d_header, *d_bound, *d_hits, *d_cv;
   uint8_t cached_prefix[64];
   bool prefix_ready;
+  TPlan *d_combined_plan;
+  uint32_t *d_combined_digests;
 };
 
 #define TRY(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) return (int)e_; } while (0)
@@ -942,6 +962,49 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
   return 0;
 }
 
+int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
+                        uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits) {
+  if (!count || count > first->capacity || count > second->capacity || first->device != second->device)
+    return (int)cudaErrorInvalidValue;
+  TRY(cudaSetDevice(first->device));
+  if (!first->d_combined_digests)
+    TRY(cudaMalloc(&first->d_combined_digests, (size_t)first->capacity * 32));
+  for (neb2t_scan *s : {first, second}) {
+    if (!s->d_combined_plan) TRY(cudaMalloc(&s->d_combined_plan, sizeof s->plan));
+    TRY(cudaMemcpy(s->d_combined_plan, &s->plan, sizeof s->plan, cudaMemcpyHostToDevice));
+  }
+  const int st = upload_job(second, header, bound);
+  if (st) return st;
+  for (uint32_t done = 0; done < count; done += CHUNK) {
+    const uint32_t part = count - done < CHUNK ? count - done : CHUNK;
+    const size_t shm0 = (size_t)first->plan.shared_words * 4;
+    const size_t shm1 = (size_t)second->plan.shared_words * 4;
+    const bool warp0 = first->pin >= 0 ? first->pin != 0 : first->threads == 32;
+    const bool warp1 = second->pin >= 0 ? second->pin != 0 : second->threads == 32;
+    uint32_t *digests = first->d_combined_digests;
+    if (warp0)
+      table_kernel<32, 1><<<part, 32, shm0>>>(first->d_rows, first->n, second->d_header, start + done,
+          nullptr, nullptr, 0, second->d_cv, digests, first->d_combined_plan);
+    else
+      table_kernel<THREADS, 1><<<part, THREADS, shm0>>>(first->d_rows, first->n, second->d_header, start + done,
+          nullptr, nullptr, 0, second->d_cv, digests, first->d_combined_plan);
+    TRY(cudaGetLastError());
+    if (warp1)
+      table_kernel<32, 2><<<part, 32, shm1>>>(second->d_rows, second->n, second->d_header, start + done,
+          second->d_bound, second->d_hits, second->max_hits, second->d_cv, digests, second->d_combined_plan);
+    else
+      table_kernel<THREADS, 2><<<part, THREADS, shm1>>>(second->d_rows, second->n, second->d_header, start + done,
+          second->d_bound, second->d_hits, second->max_hits, second->d_cv, digests, second->d_combined_plan);
+    TRY(cudaGetLastError());
+  }
+  uint32_t found = 0;
+  TRY(cudaMemcpy(&found, second->d_hits, sizeof found, cudaMemcpyDeviceToHost));
+  const uint32_t copied = found < second->max_hits ? found : second->max_hits;
+  if (copied) TRY(cudaMemcpy(hits, second->d_hits + 1, (size_t)copied * sizeof(*hits), cudaMemcpyDeviceToHost));
+  *nhits = copied;
+  return 0;
+}
+
 int neb2t_scan_threads(const neb2t_scan *s) { return s->threads; }
 int neb2t_scan_shapes(const neb2t_scan *s) { return s->sm6x ? 2 : 1; }
 void neb2t_scan_pin_shape(neb2t_scan *s, int i) { s->pin = i >= 0 && i < neb2t_scan_shapes(s) ? i : -1; }
@@ -959,6 +1022,8 @@ void neb2t_scan_close(neb2t_scan *s) {
   cudaFree(s->d_flags);
   cudaFree(s->d_dig);
   cudaFree(s->d_eval);
+  cudaFree(s->d_combined_plan);
+  cudaFree(s->d_combined_digests);
   delete s;
 }
 

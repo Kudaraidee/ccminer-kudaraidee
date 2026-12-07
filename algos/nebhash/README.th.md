@@ -11,6 +11,14 @@ ChaCha8 key จาก header ขนาด 80 ไบต์ด้วย BLAKE3, �
 `-a neb` เป็น alias ของ `-a nebhash` รองรับทั้ง `stratum+tcp://` แบบข้อความ
 ธรรมดาและ TLS แบบ `stratum+ssl://` / `stratum+tcps://`
 
+## NEB 1.1.0
+
+ตั้งแต่บล็อก **30420** บน mainnet พูลส่ง Kepler และ TESS ใน `slots` และ
+`weights_hashes` โดยใช้ไฟล์ dataset เดิม miner ใช้ ChaCha8 คนละบล็อกสำหรับ
+แต่ละโมเดล แล้ว hash digest ตามลำดับร่วมกับ key เป็น combined ticket
+ผลที่ GPU พบจะถูกตรวจซ้ำบน CPU ก่อนส่งแชร์ โหมดนี้ใช้ table scan ทั้งสองโมเดล
+และรายงานจำนวน attempt ที่คำนวณครบทั้งคู่ ส่วน job ก่อนอัปเกรดยังใช้การสแกนแบบโมเดลเดียว
+
 ## ชุดข้อมูล (Dataset)
 
 ชุดข้อมูลถูกล็อกด้วย consensus ให้ดาวน์โหลด `neb-datasets.bin` จากหน้า release
@@ -95,7 +103,7 @@ Apache-2.0 (`LICENSE.NEB`) ส่วนสะพาน ccminer และ stratum
 | `mining.subscribe` | `["<user agent>", "neb-pool/1"]` → object ที่มี `session`, `extranonce1`, `extranonce2_size`, `chain_id`, `dataset_hash` |
 | `mining.set_target` | `["<32-byte LE hex>"]` — ขีดจำกัดของ share |
 | `mining.set_model` | `[slot, "<weights_hash hex>", "<packed weights hex>"]` |
-| `mining.notify` | job object เดียว: `job_id`, `version`, `parent`, `time_start`, `bits`, `target`, `share_target`, `coinbase_prefix/suffix`, `branch`, `tx_count`, `shares_root`, `height`, `slot`, `weights_hash`, `expiry` |
+| `mining.notify` | job object เดียว: `job_id`, `version`, `parent`, `time_start`, `bits`, `target`, `share_target`, `coinbase_prefix/suffix`, `branch`, `tx_count`, `shares_root`, `height`, `expiry` และคู่ `slot` / `weights_hash` หรือ `slots` / `weights_hashes` สำหรับ combined job |
 | `mining.submit` | `[login, job_id, extranonce2_hex, ntime(number), nonce(number)]` |
 | `mining.block` | ส่วนเสริมจาก pool ไม่บังคับ ส่งเฉพาะหลัง node ยอมรับ candidate โดย params จะเป็น `["<job_id>", "<nonce>"]` หรือ object ที่มี `job_id`, `extranonce2`, `ntime`, `nonce`, `blockhash`, `height` จากนั้น ccminer จะ log `yay!!! ... solved: N` |
 

@@ -37,6 +37,7 @@ extern "C" {
 #include <thread>
 
 #define NEB_MAX_SLOTS   16
+#define NEB_SCAN_SLOTS  (2 * NEB_MAX_SLOTS)
 /* Nonces per table-scan call. Each call pays a few uploads and a synchronisation, and
  * can report at most MAX_NONCES shares, so the window adapts to the target: about
  * targetdiff / 8 attempts (an expected 1/8 share per call), clamped to
@@ -77,6 +78,8 @@ struct ScanHandle {
 	neb2t_scan *h = nullptr;
 	int arch = 0;
 	uint8_t model_hash[32];
+	int combined_test_slot = -1;
+	uint8_t combined_test_hash[32];
 	int logged_threads = 0;  /* launch shape last reported for this model (-D) */
 	/* Per model, the first full-window calls alternate the table and the sparse scan (rates from
 	 * calls 2 and 3), then the faster in evaluated attempts per second is kept. */
@@ -93,7 +96,7 @@ std::vector<Dataset> g_datasets;
 std::mutex g_state_lock;
 std::vector<std::shared_ptr<Model>> g_models;
 uint8_t g_dataset_hash[32] = { 0 };
-ScanHandle *g_scans[MAX_GPUS][NEB_MAX_SLOTS];
+ScanHandle *g_scans[MAX_GPUS][NEB_SCAN_SLOTS];
 char g_dataset_path[512] = { 0 };
 
 /* --benchmark: a synthetic job per mining thread (seeded model of slot 0, own header and target)
@@ -158,9 +161,13 @@ int dataset_get(void *ctx, uint32_t index, uint8_t *x)
 std::shared_ptr<Model> find_model(const uint8_t hash[32])
 {
 	std::lock_guard<std::mutex> lock(g_state_lock);
-	for (size_t i = 0; i < g_models.size(); i++)
-		if (!memcmp(g_models[i]->hash, hash, 32))
-			return g_models[i];
+	for (auto it = g_models.begin(); it != g_models.end(); ++it) {
+		if (!memcmp((*it)->hash, hash, 32)) {
+			// A combined job can keep using one model while the other changes.
+			std::rotate(it, it + 1, g_models.end());
+			return g_models.back();
+		}
+	}
 	return std::shared_ptr<Model>();
 }
 
@@ -359,7 +366,7 @@ bool scan_selftest(int thr_id, neb2t_scan *h, const Model &m, int slot, bool *sp
 	return selftest_gate(thr_id, "nebhash", passed);
 }
 
-bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32])
+bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32], int handle_slot = -1)
 {
 	if (thr_id < 0 || thr_id >= MAX_GPUS || slot < 0 || slot >= NEB_MAX_SLOTS)
 		return false;
@@ -375,7 +382,7 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32])
 	if (!a || a->id != m->arch)
 		return false;
 
-	ScanHandle *&ref = g_scans[thr_id][slot];
+	ScanHandle *&ref = g_scans[thr_id][handle_slot < 0 ? slot : handle_slot];
 	if (!ref)
 		ref = new ScanHandle();
 
@@ -390,13 +397,14 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32])
 		ref->arch = a->id;
 		/* opening the handle already built and uploaded this model */
 		memcpy(ref->model_hash, model_hash, 32);
+		ref->combined_test_slot = -1;
 		ref->calls = ref->mode = 0;
 		ref->rate_table = ref->rate_sparse = ref->frac = 0;
 		scan_selftest(thr_id, ref->h, *m, slot, &ref->sparse_ok);
 	} else if (ref->arch != a->id) {
 		neb2t_scan_close(ref->h);
 		ref->h = NULL;
-		return ensure_scan(thr_id, slot, model_hash);
+		return ensure_scan(thr_id, slot, model_hash, handle_slot);
 	}
 
 	if (memcmp(ref->model_hash, model_hash, 32)) {
@@ -406,6 +414,7 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32])
 			return false;
 		}
 		memcpy(ref->model_hash, model_hash, 32);
+		ref->combined_test_slot = -1;
 		ref->logged_threads = 0;
 		ref->calls = ref->mode = 0;
 		ref->rate_table = ref->rate_sparse = ref->frac = 0;
@@ -417,7 +426,7 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32])
 void close_all_scans()
 {
 	for (int t = 0; t < MAX_GPUS; t++) {
-		for (int s = 0; s < NEB_MAX_SLOTS; s++) {
+		for (int s = 0; s < NEB_SCAN_SLOTS; s++) {
 			if (g_scans[t][s]) {
 				neb2t_scan_close(g_scans[t][s]->h);
 				delete g_scans[t][s];
@@ -722,6 +731,120 @@ static int bench_scan(int thr_id, struct work *work, unsigned long *hashes_done)
 	return found;
 }
 
+static int verify_combined_ticket(const Model &first, const Model &second, const struct work *work,
+                                  const uint8_t header[80], uint8_t ticket[32])
+{
+	const Model *models[] = {&first, &second};
+	const uint8_t slots[] = {work->neb_slot, work->neb_second_slot};
+	uint8_t input[96], stream[128];
+	uint8_t *key = input + 64;
+	blake3_hash(header, 80, NULL, key);
+	chacha8_stream(key, stream, sizeof(stream));
+	for (int i = 0; i < 2; ++i) {
+		Dataset &ds = g_datasets[slots[i]];
+		const neb2_arch *a = neb2_arch_get(ds.arch);
+		if (!a || a->id != models[i]->arch || !models[i]->ref)
+			return -1;
+		uint32_t indices[NEB_NB];
+		for (int j = 0; j < NEB_NB; ++j)
+			indices[j] = (uint32_t)(((uint64_t)le32dec(stream + 64 * i + 4 * j) * ds.n) >> 32);
+		neb2_dataset nd = {ds.n, dataset_get, &ds};
+		std::vector<int32_t> grad((size_t)a->nweights);
+		if (neb2_share_digest(models[i]->ref.get(), &nd, indices, grad.data(), input + 32 * i, NULL))
+			return -1;
+	}
+	blake3_hash(input, sizeof(input), NULL, ticket);
+	return 0;
+}
+
+static bool combined_selftest(int thr_id, neb2t_scan *first, neb2t_scan *second,
+                              const Model &m0, const Model &m1, const struct work *work)
+{
+	constexpr uint32_t start = 0x104d;
+	struct Ticket { uint8_t hash[32]; uint32_t nonce; } tickets[NEB_ST_N];
+	uint8_t header[80];
+	memcpy(header, work->neb_header, sizeof(header));
+	for (uint32_t i = 0; i < NEB_ST_N; ++i) {
+		tickets[i].nonce = start + i;
+		write_le32(header + 76, tickets[i].nonce);
+		if (verify_combined_ticket(m0, m1, work, header, tickets[i].hash) != 0)
+			return false;
+	}
+	std::sort(tickets, tickets + NEB_ST_N, [](const Ticket &a, const Ticket &b) {
+		return le_lt(a.hash, b.hash);
+	});
+	for (uint32_t rank = 0; rank < 2; ++rank) {
+		uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
+		const int rc = neb2t_scan_combined(first, second, header, start, NEB_ST_N,
+		                                  tickets[rank].hash, hits, &nhits);
+		if (rc || nhits != rank + 1 ||
+		    std::find(hits, hits + nhits, tickets[0].nonce) == hits + nhits ||
+		    (rank && std::find(hits, hits + nhits, tickets[rank].nonce) == hits + nhits)) {
+			gpulog(LOG_ERR, thr_id, "nebhash: combined-ticket CPU/CUDA self-test failed (rank %u, CUDA %d)", rank, rc);
+			return false;
+		}
+	}
+	gpulog(LOG_INFO, thr_id, "nebhash: combined-ticket CPU/CUDA self-test passed");
+	return true;
+}
+
+static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned long *hashes_done)
+{
+	const uint32_t start = work->data[19];
+	if (start >= end)
+		return 0;
+	const int first_slot = work->neb_slot, second_slot = work->neb_second_slot;
+	// Two models can refer to the same dataset without sharing a model table.
+	const int second_handle = first_slot == second_slot ? NEB_MAX_SLOTS + second_slot : second_slot;
+	const auto first = find_model(work->neb_model_hash);
+	const auto second = find_model(work->neb_second_model_hash);
+	if (!first || !second ||
+	    !ensure_scan(thr_id, first_slot, work->neb_model_hash) ||
+	    !ensure_scan(thr_id, second_slot, work->neb_second_model_hash, second_handle)) {
+		usleep(1000 * 1000);
+		return -1;
+	}
+
+	ScanHandle *first_scan = g_scans[thr_id][first_slot];
+	ScanHandle *second_scan = g_scans[thr_id][second_handle];
+	if (first_scan->combined_test_slot != second_slot ||
+	    memcmp(first_scan->combined_test_hash, work->neb_second_model_hash, 32)) {
+		if (!combined_selftest(thr_id, first_scan->h, second_scan->h, *first, *second, work)) {
+			usleep(1000 * 1000);
+			return -1;
+		}
+		first_scan->combined_test_slot = second_slot;
+		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
+	}
+
+	const uint32_t count = std::min<uint32_t>(end - start, NEB_SCAN_CAP);
+	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
+	uint8_t header[80];
+	memcpy(header, work->neb_header, sizeof(header));
+	const int rc = neb2t_scan_combined(first_scan->h, second_scan->h,
+	                                  header, start, count, (const uint8_t *)work->target, hits, &nhits);
+	if (rc) {
+		applog(LOG_ERR, "nebhash: combined scan failed on GPU %d (%d)", device_map[thr_id], rc);
+		usleep(1000 * 1000);
+		return -1;
+	}
+
+	*hashes_done = count;
+	work->data[19] = start + count - 1;
+	int found = 0;
+	for (uint32_t i = 0; i < nhits && found < MAX_NONCES; ++i) {
+		uint8_t ticket[32];
+		write_le32(header + 76, hits[i]);
+		if (verify_combined_ticket(*first, *second, work, header, ticket) != 0 ||
+		    !le_le(ticket, (const uint8_t *)work->target))
+			continue;
+		work->nonces[found] = hits[i];
+		bn_set_target_ratio(work, (uint32_t *)ticket, found++);
+	}
+	work->valid_nonces = found;
+	return found;
+}
+
 int nebhash_scanhash(int thr_id, struct work *work, uint32_t max_nonce,
                      unsigned long *hashes_done)
 {
@@ -731,6 +854,8 @@ int nebhash_scanhash(int thr_id, struct work *work, uint32_t max_nonce,
 		return bench_scan(thr_id, work, hashes_done);
 	if (!work->is_nebhash || !nebhash_dataset_loaded())
 		return -1;
+	if (work->neb_combined)
+		return scan_combined(thr_id, work, max_nonce, hashes_done);
 
 	/* miner_thread retries a -1 at once: back off so a missing model or a
 	 * failing GPU does not turn into a busy loop flooding the log */
@@ -834,7 +959,7 @@ void nebhash_free(int thr_id)
 {
 	if (thr_id < 0 || thr_id >= MAX_GPUS)
 		return;
-	for (int s = 0; s < NEB_MAX_SLOTS; s++) {
+	for (int s = 0; s < NEB_SCAN_SLOTS; s++) {
 		if (g_scans[thr_id][s]) {
 			neb2t_scan_close(g_scans[thr_id][s]->h);
 			delete g_scans[thr_id][s];

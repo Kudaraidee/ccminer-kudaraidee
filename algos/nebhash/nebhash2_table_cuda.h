@@ -14,15 +14,19 @@ extern "C" {
 
 typedef struct neb2t_scan neb2t_scan;
 
-// As neb2_scan_open: values is n x nin values 0..7, labels n values 0..1, weights the architecture's weight count in
-// model order. The handle keeps a copy of values and labels, and builds the table of the model.
+// Values contains n x nin entries in 0..7, labels contains n entries in 0..1, and weights are in model order.
+// The handle keeps a copy of values and labels and builds the model table.
 int neb2t_scan_open(int device, int arch, const uint8_t *values, const uint8_t *labels, uint32_t n, const int8_t *weights,
                     uint32_t capacity, uint32_t max_hits, neb2t_scan **out);
 // Builds and uploads the table of another model: one sample evaluation per sample, on every thread of the host.
 int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights);
-// As neb2_scan_run: the nonces start .. start + count - 1 of the header whose ticket is not above bound.
+// Scans count nonces from start and reports hits whose ticket is at most bound.
 int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, const uint8_t *bound,
                    uint32_t *hits, uint32_t *nhits);
+// Evaluates both models in slot order and compares the combined ticket.
+int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
+                        uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits);
+
 // Sparse scan: of the nonces start .. start + count - 1 (no capacity limit), evaluates only the attempts whose
 // 16 draws hold at most one sample with a non-zero gradient (their digest is precomputed), and reports those whose
 // ticket is not above bound. *evaluated gets the number of attempts evaluated: the work done, for the hash rate.

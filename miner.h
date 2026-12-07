@@ -821,7 +821,10 @@ struct stratum_job {
 	uint32_t      neb_tx_count;
 	uint32_t      neb_expiry;
 	uint8_t       neb_slot;
+	uint8_t       neb_second_slot;
+	bool          neb_combined;
 	unsigned char neb_weights_hash[32];
+	unsigned char neb_second_weights_hash[32];
 	unsigned char neb_xnonce2[16];      // owned by the job, no coinbase to point into
 	// Veil SHA256Dv (bespoke notify, see sha256dv.cu)
 	bool          veil_sha256dv;
@@ -945,8 +948,11 @@ struct work {
 	bool          is_nebhash;
 	unsigned char neb_header[80];       // LE header, nonce zeroed
 	unsigned char neb_model_hash[32];
+	unsigned char neb_second_model_hash[32];
 	uint32_t      neb_ntime;            // numeric time sent in mining.submit
 	uint8_t       neb_slot;
+	uint8_t       neb_second_slot;
+	bool          neb_combined;
 
 	// Veil SHA256Dv job fields (bespoke notify/submit, see sha256dv.cu)
 	bool          veil_sha256dv;
