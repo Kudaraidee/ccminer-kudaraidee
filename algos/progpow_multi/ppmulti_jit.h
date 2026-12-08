@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Parameterized ProgPoW per-period JIT: generates a period-specialized CUDA
-// search kernel, compiles it with NVRTC and caches the module keyed on period.
-// The register count, cache/math op counts and the keccak seal are taken from a
-// pp_params, so one code path serves kawpow, meowpow, evrprogpow, firopow and
-// meraki. Each core owns its own ppmulti_jit instance, so the period-keyed cache
-// never collides across variants.
+// search kernel, compiles it with NVRTC and caches the module keyed on the
+// (period, num_items) pair that the generated source bakes in. The register
+// count, cache/math op counts and the keccak seal are taken from a pp_params, so
+// one code path serves kawpow, meowpow, evrprogpow, firopow, meraki and
+// progpowz. Each core owns its own ppmulti_jit instance, so the cache never
+// collides across variants.
 
 #pragma once
 
@@ -43,6 +44,8 @@ private:
     pp_params params_;
     int compiles_ = 0;
     uint64_t cached_period_ = UINT64_MAX;
+    uint32_t cached_items_ = 0;
+    bool cached_valid_ = false;
     CUmodule cached_module_ = nullptr;
     CUfunction cached_fn_ = nullptr;
 };

@@ -21,8 +21,15 @@ void  ppmulti_core_destroy(void* h);
 // Ensure the DAG for `height`'s epoch (height / p.epoch_length) is resident.
 int ppmulti_core_ensure(void* h, int height, int* regenerated);
 
-// One-time differential self-test on the resident DAG (GPU == host + negative).
+// Differential self-test on the resident DAG for `height`'s JIT period
+// (GPU == host + negative). Returns 1 on pass, 0 on hash mismatch, and -1 when
+// the test could not run (JIT/launch/readback error).
 int ppmulti_core_selftest(void* h, int height);
+
+// Consensus known-answer test of the host reference against a fixed Zano
+// vector. Cached per process. Returns 1 on pass/match, 0 on mismatch, -1 if the
+// check could not run. Non-Zano variants return 1 (no vector).
+int ppmulti_core_kat(const pp_params* p);
 
 // Launch the search kernel over `throughput` nonces from start_nonce for the
 // period of `height`. Returns 1 if a candidate meets the target AND passes host

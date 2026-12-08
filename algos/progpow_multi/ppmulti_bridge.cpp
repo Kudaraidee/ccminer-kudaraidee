@@ -16,6 +16,7 @@
 
 #include <openssl/rand.h>
 #include <string.h>
+#include <time.h>
 
 // ---- Per-variant parameters -------------------------------------------------
 
@@ -102,12 +103,19 @@ static const pp_params PP_PROGPOWZ = {
 
 // ---- Shared per-GPU state (one algo active per process) ---------------------
 
-static void*    s_core[MAX_GPUS]       = { 0 };
-static bool     s_init[MAX_GPUS]       = { 0 };
-static bool     s_selftested[MAX_GPUS] = { 0 };
-static uint64_t s_cursor[MAX_GPUS]     = { 0 };
-static uint32_t s_sig[MAX_GPUS]        = { 0 };
-static bool     s_sig_set[MAX_GPUS]    = { 0 };
+static void*    s_core[MAX_GPUS]        = { 0 };
+static bool     s_init[MAX_GPUS]        = { 0 };
+static bool     s_selftest_done[MAX_GPUS] = { 0 };
+static uint64_t s_selftest_epoch[MAX_GPUS] = { 0 };
+static uint64_t s_selftest_period[MAX_GPUS] = { 0 };
+static time_t   s_last_error[MAX_GPUS]  = { 0 };
+static uint64_t s_cursor[MAX_GPUS]      = { 0 };
+static uint32_t s_sig[MAX_GPUS]         = { 0 };
+static bool     s_sig_set[MAX_GPUS]     = { 0 };
+// Set when the host reference fails its consensus known-answer test. Mining is
+// pointless in that state: host re-verification would accept hashes that Zano
+// rejects, so every submitted share would be invalid.
+static bool     s_kat_failed            = false;
 
 static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     uint32_t max_nonce, unsigned long* hashes_done)
@@ -129,6 +137,12 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     if (!work->is_kawpow) { *hashes_done = 0; return 0; }
 
     uint32_t throughput = cuda_default_throughput(thr_id, 1U << 20);
+    // The search kernel runs 256-thread blocks with one nonce per thread. Round
+    // the scanned range to whole blocks so the launch cannot cover nonces past
+    // throughput (which would overlap the next launch's start_nonce), and so the
+    // reported hashes_done matches exactly what was scanned.
+    throughput &= ~255u;
+    if (throughput == 0) throughput = 256;
 
     if (!s_init[thr_id]) {
         cudaSetDevice(dev_id);
@@ -150,10 +164,24 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
         s_core[thr_id] = ppmulti_core_create(sm_arch, pp);
         if (!s_core[thr_id]) { gpulog(LOG_ERR, thr_id, "%s: core init failed", pp->name); return 0; }
 
+        // One-time consensus check of the host reference against Zano's own
+        // implementation (the GPU self-test cannot catch a wrong reference).
+        if (zano) {
+            const int kat = ppmulti_core_kat(pp);
+            if (kat == 0) {
+                s_kat_failed = true;
+                gpulog(LOG_ERR, thr_id, "ProgPoWZ consensus KAT FAILED: host reference does not match Zano, refusing to mine");
+            } else if (kat < 0) {
+                gpulog(LOG_WARNING, thr_id, "ProgPoWZ consensus KAT could not run");
+            }
+        }
+
         gpulog(LOG_INFO, thr_id, "Intensity set to %g, %u cuda threads",
             throughput2intensity(throughput), throughput);
         s_init[thr_id] = true;
     }
+
+    if (zano && s_kat_failed) { *hashes_done = 0; return 0; }
 
     int regenerated = 0;
     if (!ppmulti_core_ensure(s_core[thr_id], (int)work->height, &regenerated)) {
@@ -164,11 +192,25 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     if (regenerated && !opt_quiet)
         gpulog(LOG_INFO, thr_id, "%s DAG ready (height %u)", pp->name, work->height);
 
-    if (!s_selftested[thr_id]) {
-        if (ppmulti_core_selftest(s_core[thr_id], (int)work->height))
-            s_selftested[thr_id] = true;
-        else
-            gpulog(LOG_WARNING, thr_id, "%s self-test FAILED (GPU/CPU mismatch)", pp->name);
+    // Re-run the GPU/CPU self-test whenever the JIT program changes. The kernel
+    // is specialized per period, so a one-shot test at startup would never see
+    // later periods (and a fresh epoch rebuilds the DAG under it).
+    const uint64_t cur_epoch = (uint64_t)work->height / (uint64_t)pp->epoch_length;
+    const uint64_t cur_period = (uint64_t)work->height / (uint64_t)pp->period_length;
+    if (!s_selftest_done[thr_id] || s_selftest_epoch[thr_id] != cur_epoch ||
+        s_selftest_period[thr_id] != cur_period) {
+        const int self = ppmulti_core_selftest(s_core[thr_id], (int)work->height);
+        s_selftest_done[thr_id] = true;
+        s_selftest_epoch[thr_id] = cur_epoch;
+        s_selftest_period[thr_id] = cur_period;
+        if (self == 0)
+            gpulog(LOG_WARNING, thr_id, "%s self-test FAILED (GPU/CPU mismatch, epoch %llu period %llu)",
+                pp->name, (unsigned long long)cur_epoch, (unsigned long long)cur_period);
+        else if (self < 0)
+            gpulog(LOG_ERR, thr_id, "%s self-test could not run (JIT/launch/readback error)", pp->name);
+        else if (opt_debug)
+            gpulog(LOG_DEBUG, thr_id, "%s self-test OK (epoch %llu period %llu)",
+                pp->name, (unsigned long long)cur_epoch, (unsigned long long)cur_period);
     }
 
     // Job signature: reset the nonce cursor on a genuinely new job.
@@ -194,6 +236,17 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
         s_sig_set[thr_id] = true;
     }
 
+    // The nonce space below the top nibble is 60 bits wide for Zano (the whole
+    // nonce is miner-controlled) and 48 bits wide for the ethproxy variants.
+    // Wrap before a scan instead of letting start_nonce + throughput cross into
+    // the reserved prefix bits, which would rescan another worker's range.
+    if (zano) {
+        const uint64_t lo = s_cursor[thr_id] & 0x0fffffffffffffffULL;
+        s_cursor[thr_id] = (lo + throughput > 0x1000000000000000ULL) ? 0 : lo;
+    } else {
+        const uint64_t lo = s_cursor[thr_id] & 0xffffffffffffULL;
+        s_cursor[thr_id] = (lo + throughput > 0x1000000000000ULL) ? 0 : lo;
+    }
     const uint64_t start_nonce = zano
         ? ((uint64_t)thr_id << 60) | (s_cursor[thr_id] & 0x0fffffffffffffffULL)
         : ((uint64_t)work->kawpow_prefix << 48) | (s_cursor[thr_id] & 0xffffffffffffULL);
@@ -202,6 +255,19 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     unsigned char mix[32], final[32];
     int rc = ppmulti_core_search(s_core[thr_id], work->kawpow_header, start_nonce,
         work->kawpow_target, (int)work->height, throughput, &found_nonce, mix, final);
+
+    if (rc == -1) {
+        // JIT/launch/readback failed: nothing was scanned, so do not report
+        // hashes or advance the nonce cursor. Rate-limit the log; a persistent
+        // failure would otherwise print on every scanhash call.
+        const time_t now = time(NULL);
+        if (now - s_last_error[thr_id] >= 30) {
+            gpulog(LOG_ERR, thr_id, "%s: kernel launch/readback failed", pp->name);
+            s_last_error[thr_id] = now;
+        }
+        *hashes_done = 0;
+        return 0;
+    }
 
     *hashes_done = throughput;
     s_cursor[thr_id] += throughput;
@@ -219,8 +285,6 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
         gpu_increment_reject(thr_id);
         if (!opt_quiet)
             gpulog(LOG_WARNING, thr_id, "%s result does not validate on CPU!", pp->name);
-    } else if (rc < 0) {
-        gpulog(LOG_ERR, thr_id, "%s: kernel launch/JIT failed", pp->name);
     }
 
     return 0;
@@ -231,7 +295,10 @@ static void ppmulti_free(int thr_id)
     if (!s_init[thr_id]) return;
     if (s_core[thr_id]) { ppmulti_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
     s_sig_set[thr_id] = false;
-    s_selftested[thr_id] = false;
+    s_selftest_done[thr_id] = false;
+    s_selftest_epoch[thr_id] = 0;
+    s_selftest_period[thr_id] = 0;
+    s_last_error[thr_id] = 0;
     s_init[thr_id] = false;
 }
 

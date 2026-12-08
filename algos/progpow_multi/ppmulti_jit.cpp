@@ -315,7 +315,9 @@ ppmulti_jit::~ppmulti_jit()
 
 bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
 {
-    if (cached_module_ && cached_period_ == period)
+    // The DAG element count is baked into the source (PROGPOW_DAG_ELEMENTS), so
+    // it is part of the cache key along with the period.
+    if (cached_valid_ && cached_period_ == period && cached_items_ == num_items)
     {
         *fn = cached_fn_;
         return true;
@@ -348,9 +350,21 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
     }
 
     size_t ptx_size = 0;
-    nvrtcGetPTXSize(prog, &ptx_size);
+    nr = nvrtcGetPTXSize(prog, &ptx_size);
+    if (nr != NVRTC_SUCCESS || ptx_size == 0)
+    {
+        fprintf(stderr, "ppmulti_jit: nvrtcGetPTXSize: %s\n", nvrtcGetErrorString(nr));
+        nvrtcDestroyProgram(&prog);
+        return false;
+    }
     std::vector<char> ptx(ptx_size);
-    nvrtcGetPTX(prog, ptx.data());
+    nr = nvrtcGetPTX(prog, ptx.data());
+    if (nr != NVRTC_SUCCESS)
+    {
+        fprintf(stderr, "ppmulti_jit: nvrtcGetPTX: %s\n", nvrtcGetErrorString(nr));
+        nvrtcDestroyProgram(&prog);
+        return false;
+    }
     nvrtcDestroyProgram(&prog);
 
     CUmodule mod = nullptr;
@@ -376,6 +390,8 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
     cached_module_ = mod;
     cached_fn_ = f;
     cached_period_ = period;
+    cached_items_ = num_items;
+    cached_valid_ = true;
     *fn = f;
     return true;
 }
