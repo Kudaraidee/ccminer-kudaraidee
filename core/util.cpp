@@ -2365,6 +2365,9 @@ static bool nebhash_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
 	pthread_mutex_lock(&stratum_work_lock);
 	memcpy(sctx->neb_pool_target, target, sizeof(target));
 	sctx->neb_has_pool_target = true;
+	/* Keep the active job's scan target in sync so the next generated work
+	 * uses the new pool target (vardiff) without waiting for a notify. */
+	memcpy(sctx->job.neb_scan_target, target, sizeof(target));
 	sctx->job.diff = nebhash_target_to_diff(target);
 	sctx->next_diff = sctx->job.diff;
 	pthread_mutex_unlock(&stratum_work_lock);
