@@ -43,9 +43,8 @@ architecture 1 (KEP1, 784 inputs, 26,000 weights)
 | `nebhash.cpp` / `nebhash.h` | สะพานเชื่อม ccminer: โหลดชุดข้อมูล, สร้าง header, เลือกวิธีสแกน, self-test, ตรวจซ้ำบน host และส่งงาน |
 | `nebhash2.c` / `nebhash2.h` | C reference ที่เป็นแหล่งความจริงสำหรับ nebhash v2 (KEP1/RET2): ตั้งค่าโมเดล, gradient ของตัวอย่าง, ประเมิน share, ticket, model step และ state hash |
 | `nebhash2_table_cuda.cu` / `.h` | CUDA scan ที่ miner ใช้จริง: table scan (one block ต่อ nonce) และ sparse scan สำหรับ attempt ที่มีตัวอย่าง active ไม่เกินหนึ่งตัว |
-| `nebhash2_cuda.cu` / `.h` | kernel แบบ forward/backward ตรง ๆ รุ่นก่อนหน้า เก็บไว้สำหรับการเริ่มต้นและอ้างอิง miner ไม่ได้เรียกใช้ |
 | `shares.c` / `shares.h` | reference แบบพกพาของ PoW training-share รุ่นเดิม (v1) และค่าคงที่ร่วม (`NEB_NB=16`, `NEB_CLIP=256`, ...) |
-| `cuda/blake3_device.cuh` | BLAKE3 กลางสำหรับ CUDA kernel ทั้งสองตัวและ C reference ฝั่ง host ใช้ chunk tree เต็มรูปแบบสำหรับ hash ชุดข้อมูลและโมเดล |
+| `cuda/blake3_device.cuh` | BLAKE3 กลางสำหรับ CUDA scan และ C reference ฝั่ง host ใช้ chunk tree เต็มรูปแบบสำหรับ hash ชุดข้อมูลและโมเดล |
 | `chacha8.c` | ChaCha8 แบบพกพาที่ C reference ใช้ |
 | `LICENSE.NEB` | ใบอนุญาต Apache-2.0 สำหรับโค้ด reference ที่นำมารวมไว้ |
 

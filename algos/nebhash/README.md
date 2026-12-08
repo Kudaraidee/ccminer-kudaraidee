@@ -44,9 +44,8 @@ slots; slot 0 is architecture 1 (KEP1, 784 inputs, 26,000 weights).
 | `nebhash.cpp` / `nebhash.h` | ccminer bridge: dataset load, header build, scan selection, self-test, host re-verify and submit. |
 | `nebhash2.c` / `nebhash2.h` | Authoritative portable C reference for nebhash v2 (KEP1/RET2): model init, sample gradient, share evaluation, ticket, model step and state hashes. |
 | `nebhash2_table_cuda.cu` / `.h` | CUDA scans used by the miner: the table scan (one block per nonce) and the sparse scan for attempts with at most one active sample. |
-| `nebhash2_cuda.cu` / `.h` | Earlier direct forward/backward kernel, kept for bring-up and reference; the miner does not call it. |
 | `shares.c` / `shares.h` | Portable reference for the original (v1) training-share PoW and the shared constants (`NEB_NB=16`, `NEB_CLIP=256`, ...). |
-| `cuda/blake3_device.cuh` | Shared BLAKE3 for both CUDA kernels and the host reference. The host uses the full chunk tree for dataset and model hashes. |
+| `cuda/blake3_device.cuh` | Shared BLAKE3 for the CUDA scans and the host reference. The host uses the full chunk tree for dataset and model hashes. |
 | `chacha8.c` | Portable ChaCha8 used by the C reference. |
 | `LICENSE.NEB` | Apache-2.0 licence for the vendored reference code. |
 

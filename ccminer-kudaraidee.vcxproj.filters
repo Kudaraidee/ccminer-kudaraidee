@@ -810,9 +810,6 @@
     <CudaCompile Include="algos\quark\anime.cu">
       <Filter>Source Files\CUDA\quark</Filter>
     </CudaCompile>
-    <CudaCompile Include="algos\nebhash\nebhash2_cuda.cu">
-      <Filter>Source Files\CUDA\nebhash</Filter>
-    </CudaCompile>
     <CudaCompile Include="algos\nebhash\nebhash2_table_cuda.cu">
       <Filter>Source Files\CUDA\nebhash</Filter>
     </CudaCompile>

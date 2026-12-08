@@ -39,7 +39,6 @@ ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  algos/nebhash/nebhash2.c algos/nebhash/nebhash2.h \
 			  algos/nebhash/shares.c algos/nebhash/shares.h \
 			  algos/nebhash/chacha8.c algos/nebhash/chacha8.h \
-			  algos/nebhash/nebhash2_cuda.cu algos/nebhash/nebhash2_cuda.h \
 			  algos/nebhash/nebhash2_table_cuda.cu algos/nebhash/nebhash2_table_cuda.h \
 			  algos/nebhash/LICENSE.NEB \
 			  algos/verthash/verthash.cu algos/verthash/cuda_verthash.cu \
@@ -290,10 +289,6 @@ algos/bc3hash/bc3hash.o: algos/bc3hash/bc3hash.cu algos/bc3hash/cuda/bc3_constan
 algos/pearlhash/pearlhash.o: algos/pearlhash/pearlhash.cu algos/pearlhash/pearl_device.cuh \
 		algos/pearlhash/pearl_ref.h algos/pearlhash/pearl_proof.h cuda/blake3_device.cuh
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 -o $@ -c $<
-
-algos/nebhash/nebhash2_cuda.o: algos/nebhash/nebhash2_cuda.cu algos/nebhash/nebhash2_cuda.h \
-		algos/nebhash/nebhash2.h cuda/blake3_device.cuh
-	$(NVCC) $(nvcc_FLAGS) -o $@ -c $<
 
 # No --maxrregcount for this TU: the kernel's __launch_bounds__ controls the
 # register budget, including the one-warp Pascal shape.

@@ -1,8 +1,7 @@
 #ifndef NEB_NEBHASH2_TABLE_CUDA_H
 #define NEB_NEBHASH2_TABLE_CUDA_H
-// Nonce scan of nebhash v2 (spec/nebhash-v2.md) on a CUDA device from a table of per-sample gradients: the contract of
-// nebhash2_cuda.h under other names, and the same tickets as pow/ref/nebhash2.c bit for bit (the miner checks them
-// against it). For each model the host evaluates every sample of the dataset once with neb2_sample_grad and uploads
+// Nonce scan of nebhash v2 (spec/nebhash-v2.md) on a CUDA device from a table of per-sample gradients. The miner checks
+// that tickets match pow/ref/nebhash2.c bit for bit. For each model the host evaluates every sample of the dataset once with neb2_sample_grad and uploads
 // one row per sample; an attempt then reads its 16 rows, adds them, clips the sum and hashes the digest. The status
 // values are cudaError_t codes; 0 is success. A handle belongs to one device and must be used from one thread at a
 // time.

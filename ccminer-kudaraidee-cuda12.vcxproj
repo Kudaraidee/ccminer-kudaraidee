@@ -444,7 +444,6 @@
       <MaxRegCount>255</MaxRegCount>
     </CudaCompile>
     <CudaCompile Include="algos\pearlhash\pearlhash.cu" />
-    <CudaCompile Include="algos\nebhash\nebhash2_cuda.cu" />
     <CudaCompile Include="algos\nebhash\nebhash2_table_cuda.cu">
       <MaxRegCount>0</MaxRegCount>
     </CudaCompile>
