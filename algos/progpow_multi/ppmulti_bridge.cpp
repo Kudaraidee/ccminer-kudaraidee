@@ -17,6 +17,7 @@
 #include <openssl/rand.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 // ---- Per-variant parameters -------------------------------------------------
 
@@ -151,7 +152,7 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
             cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
         }
         // Bind the runtime primary context for the driver-API (NVRTC) launches.
-        if (cuInit(0) != CUDA_SUCCESS) { gpulog(LOG_ERR, thr_id, "%s: cuInit failed", pp->name); return 0; }
+        if (cuInit(0) != CUDA_SUCCESS) { gpulog(LOG_ERR, thr_id, "%s: cuInit failed", pp->name); usleep(1000 * 1000); return 0; }
         CUdevice cudev; CUcontext cuctx = NULL;
         cuDeviceGet(&cudev, dev_id);
         cuDevicePrimaryCtxRetain(&cuctx, cudev);
@@ -162,7 +163,7 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
         const int sm_arch = prop.major * 10 + prop.minor;
 
         s_core[thr_id] = ppmulti_core_create(sm_arch, pp);
-        if (!s_core[thr_id]) { gpulog(LOG_ERR, thr_id, "%s: core init failed", pp->name); return 0; }
+        if (!s_core[thr_id]) { gpulog(LOG_ERR, thr_id, "%s: core init failed", pp->name); usleep(1000 * 1000); return 0; }
 
         // One-time consensus check of the host reference against Zano's own
         // implementation (the GPU self-test cannot catch a wrong reference).
@@ -181,12 +182,13 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
         s_init[thr_id] = true;
     }
 
-    if (zano && s_kat_failed) { *hashes_done = 0; return 0; }
+    if (zano && s_kat_failed) { *hashes_done = 0; usleep(1000 * 1000); return 0; }
 
     int regenerated = 0;
     if (!ppmulti_core_ensure(s_core[thr_id], (int)work->height, &regenerated)) {
         gpulog(LOG_ERR, thr_id, "%s: DAG build failed for height %u", pp->name, work->height);
         *hashes_done = 0;
+        usleep(1000 * 1000);
         return 0;
     }
     if (regenerated && !opt_quiet)
@@ -226,6 +228,7 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
             if (RAND_bytes(reinterpret_cast<unsigned char*>(&random_nonce), sizeof(random_nonce)) != 1) {
                 gpulog(LOG_ERR, thr_id, "ProgPoWZ: could not initialize nonce");
                 *hashes_done = 0;
+                usleep(1000 * 1000);
                 return 0;
             }
             s_cursor[thr_id] = random_nonce & 0x07ffffffffffffffULL;
@@ -266,6 +269,7 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
             s_last_error[thr_id] = now;
         }
         *hashes_done = 0;
+        usleep(1000 * 1000);
         return 0;
     }
 
@@ -322,4 +326,5 @@ extern "C" int scanhash_meraki(int thr_id, struct work* work, uint32_t max_nonce
 extern "C" void free_meowpow(int thr_id)    { ppmulti_free(thr_id); }
 extern "C" void free_evrprogpow(int thr_id) { ppmulti_free(thr_id); }
 extern "C" void free_firopow(int thr_id)    { ppmulti_free(thr_id); }
+extern "C" void free_progpowz(int thr_id)   { ppmulti_free(thr_id); }
 extern "C" void free_meraki(int thr_id)     { ppmulti_free(thr_id); }
