@@ -788,6 +788,16 @@ static bool combined_selftest(int thr_id, neb2t_scan *first, neb2t_scan *second,
 	return true;
 }
 
+/* Nonces per table-scan call: about targetdiff / 8 (an expected 1/8 share per
+ * call), clamped to [NEB_SCAN_MIN, NEB_SCAN_CAP]. */
+static uint32_t table_window(const struct work *work)
+{
+	const double want = work->targetdiff / 8.0;
+	return want <= (double)NEB_SCAN_MIN ? NEB_SCAN_MIN
+	     : want >= (double)NEB_SCAN_CAP ? NEB_SCAN_CAP
+	     : (uint32_t)want;
+}
+
 static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned long *hashes_done)
 {
 	const uint32_t start = work->data[19];
@@ -817,7 +827,10 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
 	}
 
-	const uint32_t count = std::min<uint32_t>(end - start, NEB_SCAN_CAP);
+	uint32_t count = end - start;
+	const uint32_t window = table_window(work);
+	if (count > window)
+		count = window;
 	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
 	uint8_t header[80];
 	memcpy(header, work->neb_header, sizeof(header));
@@ -882,10 +895,7 @@ int nebhash_scanhash(int thr_id, struct work *work, uint32_t max_nonce,
 		window = want <= (double)NEB_SPARSE_MIN ? NEB_SPARSE_MIN
 		       : want >= (double)NEB_SPARSE_CAP ? NEB_SPARSE_CAP : (uint32_t)want;
 	} else {
-		window = NEB_SCAN_MIN;
-		if (work->targetdiff / 8.0 > (double)NEB_SCAN_MIN)
-			window = work->targetdiff / 8.0 >= (double)NEB_SCAN_CAP ? NEB_SCAN_CAP
-			                                                       : (uint32_t)(work->targetdiff / 8.0);
+		window = table_window(work);
 	}
 	/* a call cut short by the end of the nonce slice is not timed for the decision below */
 	const bool full = count >= window;
