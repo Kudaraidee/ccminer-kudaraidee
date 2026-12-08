@@ -928,8 +928,12 @@ int nebhash_scanhash(int thr_id, struct work *work, uint32_t max_nonce,
 			(sparse ? sh->rate_sparse : sh->rate_table) = evaluated / sec;
 		if (sh->mode == 0 && full && sec > 0 && ++sh->calls >= 4) {
 			sh->mode = sh->rate_sparse > sh->rate_table ? 2 : 1;
-			gpulog(LOG_INFO, thr_id, "nebhash slot %d: sparse scan %.2f MH/s (%.3f %% of nonces evaluated), table %.2f MH/s: using the %s scan",
-				slot, sh->rate_sparse / 1e6, 100.0 * sh->frac, sh->rate_table / 1e6, sh->mode == 2 ? "sparse" : "table");
+			const double sparse_nonce_mhs = sh->frac > 0 ? (sh->rate_sparse / sh->frac) / 1e6 : 0.0;
+			gpulog(LOG_INFO, thr_id,
+				"nebhash slot %d: sparse %.2f MH/s evaluated (~%.2f MH/s nonce rate, %.3f%% of nonces), table %.2f MH/s: using %s scan%s",
+				slot, sh->rate_sparse / 1e6, sparse_nonce_mhs, 100.0 * sh->frac,
+				sh->rate_table / 1e6, sh->mode == 2 ? "sparse" : "table",
+				sh->mode == 2 ? " (reported hashrate counts evaluated attempts)" : "");
 		}
 	}
 
