@@ -30,7 +30,6 @@ struct nonce_range
 	char job_id[sizeof(((struct work *)0)->job_id)];
 	unsigned char header[32];
 	unsigned char seed[32];
-	unsigned char target[32];
 	uint64_t prefix;
 	unsigned prefix_len;
 	int epoch;
@@ -98,17 +97,16 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, unsigned long *hash
 		return 0;
 	}
 
+	// A vardiff update changes which shares qualify while leaving the nonce range in progress.
 	nonce_range &range = s_ranges[thr_id];
 	if (!range.initialized || strcmp(range.job_id, work->job_id) ||
 		range.prefix != work->xhash_prefix ||
 		range.prefix_len != plen || range.epoch != epoch ||
 		memcmp(range.header, work->kawpow_header, sizeof(range.header)) ||
-		memcmp(range.seed, work->kawpow_seed, sizeof(range.seed)) ||
-		memcmp(range.target, work->kawpow_target, sizeof(range.target))) {
+		memcmp(range.seed, work->kawpow_seed, sizeof(range.seed))) {
 		memcpy(range.job_id, work->job_id, sizeof(range.job_id));
 		memcpy(range.header, work->kawpow_header, sizeof(range.header));
 		memcpy(range.seed, work->kawpow_seed, sizeof(range.seed));
-		memcpy(range.target, work->kawpow_target, sizeof(range.target));
 		range.prefix = work->xhash_prefix;
 		range.prefix_len = plen;
 		range.epoch = epoch;
@@ -133,6 +131,14 @@ extern "C" int scanhash_xhash(int thr_id, struct work *work, unsigned long *hash
 	}
 
 	if (!s_init[thr_id]) {
+		// The DAG pointer, header and target are shared CUDA symbols on each device.
+		for (int thread = 0; thread < opt_n_threads; thread++) {
+			if (thread != thr_id && device_map[thread] == dev_id) {
+				gpulog(LOG_ERR, thr_id, "XHash requires one mining thread per GPU (check -d and -t)");
+				proper_exit(EXIT_CODE_SW_INIT_ERROR);
+				return 0;
+			}
+		}
 		cudaSetDevice(dev_id);
 		if (opt_cudaschedule == -1 && gpu_threads == 1) {
 			cudaDeviceReset();

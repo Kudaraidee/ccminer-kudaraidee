@@ -61,6 +61,10 @@ On a GTX 1050 Ti this improved sustained hashrate from ~8.6 MH/s (`standard`
 forced) to ~9.4 MH/s (`dedup` forced). The choice is re-made whenever a GPU
 thread is reinitialized.
 
+XHash requires one mining thread per GPU because its CUDA job and DAG state
+are shared on each device. If the pool updates only the share target for the
+current job, scanning continues from the current nonce with the new target.
+
 ## Pool protocol
 
 XHash supports two common XHash stratum dialects, selected by the shape of
