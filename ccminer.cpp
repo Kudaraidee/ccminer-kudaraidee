@@ -4176,6 +4176,8 @@ wait_stratum_url:
 		      (stratum.job.height != g_work.height ||
 		       memcmp(stratum.job.kawpow_seed, g_work.kawpow_seed, 32) ||
 		       memcmp(stratum.job.kawpow_target, g_work.kawpow_target, 32))) ||
+	     (opt_algo == ALGO_NEBHASH &&
+	      memcmp(stratum.job.neb_scan_target, g_work.target, 32)) ||
 	     (opt_algo == ALGO_HOOSAT &&
 	      (stratum.job.hoosat_ts != g_work.hoosat_ts ||
 	       memcmp(stratum.job.kawpow_header, g_work.kawpow_header, 32) ||
