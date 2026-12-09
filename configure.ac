@@ -1,4 +1,4 @@
-AC_INIT([ccminer-kudaraidee], [1.4.0], [], [ccminer-kudaraidee], [https://github.com/Kudaraidee/ccminer-kudaraidee])
+AC_INIT([ccminer-kudaraidee], [1.4.1], [], [ccminer-kudaraidee], [https://github.com/Kudaraidee/ccminer-kudaraidee])
 
 AC_PREREQ([2.59c])
 AC_CANONICAL_SYSTEM
