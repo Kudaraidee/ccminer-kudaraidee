@@ -91,6 +91,7 @@ static_assert(THREADS % 8 == 0, "the fixed lane index needs THREADS % 8 == 0"); 
 template <int NT, bool FIXED>
 __device__ __forceinline__ void linear_layer(const uint8_t *__restrict__ rows, const uint32_t *rb, const int32_t *S,
                                              const TPlan &plan, int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
+  if (!nact) return;
   const int cin = plan.cin[i];
   const int xat = plan.at[i] + plan.cout[i];
   uint32_t acc = 0;
@@ -126,6 +127,7 @@ __device__ __forceinline__ void linear_layer(const uint8_t *__restrict__ rows, c
 template <int NT>
 __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ rows, const uint32_t *rb, const int32_t *S,
                                                    const TPlan &plan, int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
+  if (!nact) return;
   const int cin = plan.cin[i];
   const int xat = plan.at[i] + plan.cout[i];
   uint32_t acc0 = 0, acc1 = 0;
@@ -170,12 +172,98 @@ __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ r
 #else
 #define NEB_TABLE_BOUNDS __launch_bounds__(NT)
 #endif
+struct CombinedDraws {
+  uint32_t offset, key[8], indices[NEB_NB];
+};
+
+template <int Mode>
+static __device__ __forceinline__ void finish_table_ticket(
+    const uint32_t *lanes, const uint32_t *key, const uint32_t *bound, uint32_t *hits,
+    uint32_t max_hits, uint32_t nonce, uint32_t offset, uint32_t *digests) {
+  uint32_t blk[16], t[8];
+  if (Mode == 1) {
+    for (int i = 0; i < 8; ++i) digests[8 * offset + i] = lanes[i];
+    return;
+  }
+  if (Mode == 2) {
+    uint32_t combined_cv[8];
+    for (int i = 0; i < 8; ++i) {
+      blk[i] = digests[8 * offset + i];
+      blk[8 + i] = lanes[i];
+    }
+    blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START, combined_cv);
+    uint32_t tail[16] = {};
+    for (int i = 0; i < 8; ++i) tail[i] = key[i];
+    blake3_compress(combined_cv, tail, 0, 32, BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
+  } else {
+    for (int i = 0; i < 8; ++i) { blk[i] = lanes[i]; blk[8 + i] = key[i]; }
+    blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
+  }
+  bool ok = true;
+  for (int k = 7; k >= 0; k--) {
+    if (t[k] != bound[k]) { ok = t[k] < bound[k]; break; }
+  }
+  if (ok) {
+    const uint32_t at = atomicAdd(hits, 1u);
+    if (at < max_hits) hits[1 + at] = nonce;
+  }
+}
+
+// Complete inexpensive digests directly. Compact the remaining draws without a per-nonce atomic.
+template <int Mode>
+__global__ void classify_combined(const uint32_t *flags, const uint32_t *single, uint32_t n,
+                                  const uint32_t *header, const uint32_t *cv, uint32_t start, uint32_t count,
+                                  const uint32_t *bound, uint32_t *hits, uint32_t max_hits, uint32_t *digests,
+                                  CombinedDraws *queue, uint32_t *queued) {
+  const uint32_t offset = blockIdx.x * blockDim.x + threadIdx.x;
+  uint32_t key[8], indices[NEB_NB], sample = n, active = 0;
+  if (offset < count) {
+    uint32_t tail[16] = { __ldg(header + 16), __ldg(header + 17), __ldg(header + 18), start + offset };
+    uint32_t prefix[8], words[16];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) prefix[i] = __ldg(cv + i);
+    blake3_compress(prefix, tail, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, key);
+    chacha8_block(key, words, Mode == 2 ? 1 : 0);
+#pragma unroll
+    for (int i = 0; i < NEB_NB; ++i) {
+      const uint32_t index = __umulhi(words[i], n);
+      indices[i] = index;
+      if ((__ldg(flags + (index >> 5)) >> (index & 31)) & 1u) {
+        ++active;
+        sample = index;
+      }
+    }
+  }
+
+  const uint32_t mask = __ballot_sync(0xffffffffu, offset < count && active > 1);
+  if (offset >= count) return;
+  if (active <= 1) {
+    uint32_t digest[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) digest[i] = __ldg(single + 8 * sample + i);
+    finish_table_ticket<Mode>(digest, key, bound, hits, max_hits, start + offset, offset, digests);
+  } else {
+    const int leader = __ffs(mask) - 1;
+    const int lane = threadIdx.x & 31;
+    uint32_t base = lane == leader ? atomicAdd(queued, __popc(mask)) : 0;
+    base = __shfl_sync(mask, base, leader);
+    CombinedDraws &out = queue[base + __popc(mask & ((1u << lane) - 1))];
+    out.offset = offset;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out.key[i] = key[i];
+#pragma unroll
+    for (int i = 0; i < NEB_NB; ++i) out.indices[i] = indices[i];
+  }
+}
+
 template <int NT, int Mode = 0>
 __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, uint32_t n,
                                                         const uint32_t *__restrict__ h0, uint32_t start,
                                                         const uint32_t *__restrict__ bound, uint32_t *hits,
                                                         uint32_t max_hits, const uint32_t *__restrict__ cv,
-                                                        uint32_t *digests = nullptr, const TPlan *job_plan = nullptr) {
+                                                        uint32_t *digests = nullptr, const TPlan *job_plan = nullptr,
+                                                        const uint32_t *flags = nullptr, const uint32_t *single = nullptr,
+                                                        const CombinedDraws *queue = nullptr) {
   const TPlan &plan = Mode ? *job_plan : P;
   extern __shared__ int32_t S[];  // per linear layer: cout x 4 words of errors (inputs reloaded from rows)
   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8];
@@ -185,9 +273,13 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   // is inactive contributes exact zeros to that channel's weights, so its loads are skipped
   __shared__ uint32_t cm[NEB2_MAX_LAYERS][32], smask[NEB2_MAX_LAYERS][NEB_NB];
   const int tid = threadIdx.x;
-  const uint32_t nonce = start + blockIdx.x;
+  const uint32_t offset = Mode && queue ? queue[blockIdx.x].offset : blockIdx.x;
+  const uint32_t nonce = start + offset;
   if (tid < 8) lanes[tid] = 0;
-  if (tid == 0) {
+  if (Mode && queue) {
+    if (tid < 8) key[tid] = queue[blockIdx.x].key[tid];
+    if (tid < NEB_NB) idx[tid] = queue[blockIdx.x].indices[tid];
+  } else if (tid == 0) {
     uint32_t b1[16] = { h0[16], h0[17], h0[18], nonce };
     uint32_t k[8], u[16];
     blake3_compress(cv, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
@@ -196,6 +288,25 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
     for (int j = 0; j < NEB_NB; j++) idx[j] = (uint32_t)(((unsigned long long)u[j] * n) >> 32);
   }
   __syncthreads();
+  // A single active draw has the same digest as that row on its own.
+  // Attempts with more active draws still take the full table path.
+  if (Mode && NT == 32 && flags) {
+    bool active_draw = false;
+    if (tid < NEB_NB) {
+      const uint32_t sample = idx[tid];
+      active_draw = (__ldg(flags + (sample >> 5)) >> (sample & 31)) & 1u;
+    }
+    const uint32_t mask = __ballot_sync(0xffffffffu, active_draw);
+    if ((mask & (mask - 1)) == 0) {
+      if (tid == 0) {
+        const uint32_t sample = mask ? idx[__ffs(mask) - 1] : n;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lanes[i] = __ldg(single + 8 * sample + i);
+        finish_table_ticket<Mode>(lanes, key, bound, hits, max_hits, nonce, offset, digests);
+      }
+      return;
+    }
+  }
   // Row offsets fit in 32 bits for the official dataset (build() rejects a
   // larger table), which avoids a 64-bit multiply on every row byte load.
   uint32_t rb[NEB_NB];
@@ -446,35 +557,8 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
       }
     }
   }
-  if (tid == 0) {
-    uint32_t blk[16], t[8];
-    if (Mode == 1) {
-      for (int i = 0; i < 8; ++i) digests[8 * blockIdx.x + i] = lanes[i];
-      return;
-    }
-    if (Mode == 2) {
-      uint32_t combined_cv[8];
-      for (int i = 0; i < 8; ++i) {
-        blk[i] = digests[8 * blockIdx.x + i];
-        blk[8 + i] = lanes[i];
-      }
-      blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START, combined_cv);
-      uint32_t tail[16] = {};
-      for (int i = 0; i < 8; ++i) tail[i] = key[i];
-      blake3_compress(combined_cv, tail, 0, 32, BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
-    } else {
-      for (int i = 0; i < 8; ++i) { blk[i] = lanes[i]; blk[8 + i] = key[i]; }
-      blake3_compress(blake3_iv(), blk, 0, 64, BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT, t);
-    }
-    bool ok = true;
-    for (int k = 7; k >= 0; k--) {
-      if (t[k] != bound[k]) { ok = t[k] < bound[k]; break; }
-    }
-    if (ok) {
-      const uint32_t at = atomicAdd(hits, 1u);
-      if (at < max_hits) hits[1 + at] = nonce;
-    }
-  }
+  if (tid == 0)
+    finish_table_ticket<Mode>(lanes, key, bound, hits, max_hits, nonce, offset, digests);
 }
 
 // Sparse scan. Many samples of a trained model have an all-zero gradient, and a zero entry adds the constant
@@ -565,6 +649,8 @@ struct neb2t_scan {
   int combined_trials;
   float combined_rates[combined_shape_count][combined_samples];
   uint32_t *d_combined_digests;
+  CombinedDraws *d_combined_queue;
+  uint32_t *d_combined_queued;
 };
 
 #define TRY(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) return (int)e_; } while (0)
@@ -833,9 +919,27 @@ static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, u
                     : combined_shapes[timed ? shape : model->combined_preferred];
   const size_t shared = (size_t)model->plan.shared_words * sizeof(int32_t);
   if (timed) TRY(cudaEventRecord(model->ev[0]));
-  if (threads == 32)
+  const uint32_t *flags = model->nactive <= model->n / 4 ? model->d_flags : nullptr;
+  // Smaller batches do not amortize the extra launch and host-visible queue count.
+  if (threads == 32 && flags && count >= 32768) {
+    if (!model->d_combined_queue)
+      TRY(cudaMalloc(&model->d_combined_queue, (size_t)model->capacity * sizeof(CombinedDraws)));
+    if (!model->d_combined_queued)
+      TRY(cudaMalloc(&model->d_combined_queued, sizeof(uint32_t)));
+    TRY(cudaMemset(model->d_combined_queued, 0, sizeof(uint32_t)));
+    classify_combined<Mode><<<(count + 127) / 128, 128>>>(model->d_flags, model->d_dig, model->n,
+        job->d_header, job->d_cv, start, count, job->d_bound, job->d_hits, job->max_hits,
+        digests, model->d_combined_queue, model->d_combined_queued);
+    TRY(cudaGetLastError());
+    uint32_t queued;
+    TRY(cudaMemcpy(&queued, model->d_combined_queued, sizeof queued, cudaMemcpyDeviceToHost));
+    if (queued)
+      table_kernel<32, Mode><<<queued, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
+          job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan,
+          nullptr, nullptr, model->d_combined_queue);
+  } else if (threads == 32)
     table_kernel<32, Mode><<<count, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
-        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
+        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan, flags, model->d_dig);
   else if (threads == 64)
     table_kernel<64, Mode><<<count, 64, shared>>>(model->d_rows, model->n, job->d_header, start,
         job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
@@ -1078,6 +1182,8 @@ void neb2t_scan_close(neb2t_scan *s) {
   cudaFree(s->d_eval);
   cudaFree(s->d_combined_plan);
   cudaFree(s->d_combined_digests);
+  cudaFree(s->d_combined_queue);
+  cudaFree(s->d_combined_queued);
   delete s;
 }
 

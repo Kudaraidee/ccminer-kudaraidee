@@ -34,6 +34,7 @@ extern "C" {
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <thread>
 
 #define NEB_MAX_SLOTS   16
@@ -51,8 +52,8 @@ extern "C" {
 #define NEB_ST_SPARSE   8192
 /* Sparse scan: nonces per call (only a fraction of them is evaluated), sized like the table
  * window through the measured fraction, clamped to this range. */
-#define NEB_SPARSE_MIN  (1u << 20)
-#define NEB_SPARSE_CAP  (1u << 27)
+#define NEB_SPARSE_MIN  (1u << 18)
+#define NEB_SPARSE_CAP  (1u << 25)
 /* --benchmark: one share per 2^22 attempts (a few per second), each re-verified on the CPU. */
 #define NEB_BENCH_BITS  22
 
@@ -74,12 +75,31 @@ struct Model {
 	std::shared_ptr<neb2_model> ref;   /* 130 KB; keep off the stack */
 };
 
+constexpr uint32_t combined_batches[] = {8192, 16384, 32768};
+constexpr unsigned combined_batch_count = sizeof(combined_batches) / sizeof(combined_batches[0]);
+constexpr unsigned combined_batch_samples = 3;
+
+struct CombinedBatchTune {
+	unsigned eligible = 0;
+	unsigned trials = 0;
+	unsigned preferred = combined_batch_count - 1;
+	bool selected = false;
+	double rates[combined_batch_count][combined_batch_samples];
+
+	void reset()
+	{
+		trials = 0;
+		selected = false;
+	}
+};
+
 struct ScanHandle {
 	neb2t_scan *h = nullptr;
 	int arch = 0;
 	uint8_t model_hash[32];
 	int combined_test_slot = -1;
 	int combined_logged_threads = 0;
+	CombinedBatchTune combined_batch;
 	uint8_t combined_test_hash[32];
 	int logged_threads = 0;  /* launch shape last reported for this model (-D) */
 	/* Per model, the first full-window calls alternate the table and the sparse scan (rates from
@@ -840,13 +860,30 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 			return -1;
 		}
 		first_scan->combined_test_slot = second_slot;
+		first_scan->combined_batch.reset();
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
 	}
 
-	uint32_t count = end - start;
 	const uint32_t window = table_window(work);
-	if (count > window)
-		count = window;
+	CombinedBatchTune &batch = first_scan->combined_batch;
+	unsigned eligible = combined_batch_count;
+	while (eligible > 1 && combined_batches[eligible - 1] > window)
+		--eligible;
+	if (batch.eligible != eligible) {
+		batch.eligible = eligible;
+		batch.reset();
+	}
+	const bool shapes_ready = neb2t_scan_combined_threads(first_scan->h) &&
+	                          neb2t_scan_combined_threads(second_scan->h);
+	const unsigned preferred = std::min(batch.preferred, eligible - 1);
+	const bool tuning = shapes_ready && !batch.selected && eligible > 1;
+	const unsigned candidate = tuning ? (preferred + batch.trials) % eligible : preferred;
+	const uint32_t requested = shapes_ready ? combined_batches[candidate] : window;
+	const uint32_t count = std::min(end - start, requested);
+	const bool timed = tuning && count == requested;
+	using Clock = std::chrono::steady_clock;
+	const auto begin = timed ? Clock::now() : Clock::time_point{};
+
 	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
 	uint8_t header[80];
 	memcpy(header, work->neb_header, sizeof(header));
@@ -856,6 +893,32 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		applog(LOG_ERR, "nebhash: combined scan failed on GPU %d (%d)", device_map[thr_id], rc);
 		usleep(1000 * 1000);
 		return -1;
+	}
+
+	if (timed) {
+		const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+		if (seconds > 0) {
+			const unsigned round = batch.trials++ / eligible;
+			// Warm each size once, then compare the median of three interleaved batches.
+			if (round > 0)
+				batch.rates[candidate][round - 1] = count / seconds;
+			if (batch.trials == eligible * (combined_batch_samples + 1)) {
+				double best = 0;
+				for (unsigned i = 0; i < eligible; ++i) {
+					auto &rates = batch.rates[i];
+					std::sort(rates, rates + combined_batch_samples);
+					best = std::max(best, rates[combined_batch_samples / 2]);
+				}
+				// Within 2% of the fastest rate, prefer the shorter time to the next job check.
+				unsigned size = 0;
+				while (batch.rates[size][combined_batch_samples / 2] < best * 0.98)
+					++size;
+				batch.preferred = size;
+				batch.selected = true;
+				gpulog(LOG_INFO, thr_id, "nebhash combined batch: %u nonces (%.2f MH/s during tuning)",
+				       combined_batches[size], batch.rates[size][combined_batch_samples / 2] / 1e6);
+			}
+		}
 	}
 
 	for (ScanHandle *scan : {first_scan, second_scan}) {
