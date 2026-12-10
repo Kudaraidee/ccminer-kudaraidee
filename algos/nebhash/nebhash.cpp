@@ -44,7 +44,7 @@ extern "C" {
  * targetdiff / 8 attempts (an expected 1/8 share per call), clamped to
  * [NEB_SCAN_MIN, NEB_SCAN_CAP]. */
 #define NEB_SCAN_MIN    16384
-#define NEB_SCAN_CAP    32768
+#define NEB_SCAN_CAP    24576
 #define NEB_MAX_HITS    (MAX_NONCES + 1)
 /* In-miner self-test: CPU tickets of this many nonces of a fixed header. */
 #define NEB_ST_N        32
@@ -52,8 +52,8 @@ extern "C" {
 #define NEB_ST_SPARSE   8192
 /* Sparse scan: nonces per call (only a fraction of them is evaluated), sized like the table
  * window through the measured fraction, clamped to this range. */
-#define NEB_SPARSE_MIN  (1u << 18)
-#define NEB_SPARSE_CAP  (1u << 25)
+#define NEB_SPARSE_MIN  (1u << 16)
+#define NEB_SPARSE_CAP  (1u << 24)
 /* --benchmark: one share per 2^22 attempts (a few per second), each re-verified on the CPU. */
 #define NEB_BENCH_BITS  22
 
