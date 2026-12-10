@@ -40,6 +40,8 @@ int neb2t_scan_sparse_dump(neb2t_scan *s, const uint8_t *header, uint32_t start,
 uint32_t neb2t_scan_active(const neb2t_scan *s);
 // Threads per attempt the scan uses for the current model; 0 while it is still timing both shapes (sm_6x, after each
 // model build; the timed launches are ordinary scans).
+// Pin a combined launch shape for correctness tests, or pass 0 to resume tuning.
+void neb2t_scan_pin_combined_threads(neb2t_scan *s, int threads);
 // Combined launch shape for this model, or 0 while tuning.
 int neb2t_scan_combined_threads(const neb2t_scan *s);
 int neb2t_scan_threads(const neb2t_scan *s);

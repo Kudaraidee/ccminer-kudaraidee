@@ -25,6 +25,9 @@
 // is kept. Both shapes give the same tickets, and the timed launches are real work.
 #define TUNE_MIN 1024u
 #define TUNE_ATTEMPTS 262144u
+constexpr int combined_shapes[] = {32, 64, THREADS};
+constexpr int combined_shape_count = sizeof(combined_shapes) / sizeof(combined_shapes[0]);
+constexpr int combined_samples = 5;
 
 __device__ __forceinline__ uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
 
@@ -163,7 +166,7 @@ __device__ __forceinline__ void linear_layer_pairs(const uint8_t *__restrict__ r
 #define NEB_SM6X_MINB 8
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-#define NEB_TABLE_BOUNDS __launch_bounds__(NT, NT == 32 ? 32 : NEB_SM6X_MINB)
+#define NEB_TABLE_BOUNDS __launch_bounds__(NT, NT == 32 ? 32 : NT == 64 ? 16 : NEB_SM6X_MINB)
 #else
 #define NEB_TABLE_BOUNDS __launch_bounds__(NT)
 #endif
@@ -557,9 +560,10 @@ struct neb2t_scan {
   TPlan *d_combined_plan;
   bool combined_plan_ready;
   int combined_threads;
-  bool combined_warm[2];
-  uint32_t combined_attempts[2];
-  float combined_ms[2];
+  int combined_preferred;
+  int combined_pin;
+  int combined_trials;
+  float combined_rates[combined_shape_count][combined_samples];
   uint32_t *d_combined_digests;
 };
 
@@ -778,11 +782,8 @@ static void sparse_digests(neb2t_scan *s, const neb2_arch *A, const SampleGrads 
 static int build(neb2t_scan *s, const int8_t *weights) {
   s->combined_plan_ready = false;
   s->combined_threads = s->sm6x ? 0 : THREADS;
-  for (int k = 0; k < 2; ++k) {
-    s->combined_warm[k] = false;
-    s->combined_attempts[k] = 0;
-    s->combined_ms[k] = 0.f;
-  }
+  s->combined_trials = 0;
+  s->combined_pin = 0;
   const neb2_arch *A = neb2_arch_get(s->arch);
   // the kernel lists the active outputs of a linear layer in a fixed shared array of 32
   for (int i = 0; i < A->nlayers; i++)
@@ -823,14 +824,20 @@ static int build(neb2t_scan *s, const int8_t *weights) {
 // Each combined stage has different register use and tunes independently.
 template <int Mode>
 static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, uint32_t count, uint32_t *digests) {
-  const bool timed = model->pin < 0 && !model->combined_threads && count >= TUNE_MIN;
-  const int shape = model->pin >= 0 ? model->pin
-                   : model->combined_threads ? model->combined_threads == 32
-                   : model->combined_attempts[1] < model->combined_attempts[0];
+  const bool automatic = !model->combined_pin && model->pin < 0 && !model->combined_threads;
+  const bool timed = automatic && count >= TUNE_MIN;
+  const int shape = (model->combined_preferred + model->combined_trials) % combined_shape_count;
+  const int threads = model->combined_pin ? model->combined_pin
+                    : model->pin >= 0 ? (model->pin ? 32 : THREADS)
+                    : model->combined_threads ? model->combined_threads
+                    : combined_shapes[timed ? shape : model->combined_preferred];
   const size_t shared = (size_t)model->plan.shared_words * sizeof(int32_t);
   if (timed) TRY(cudaEventRecord(model->ev[0]));
-  if (shape)
+  if (threads == 32)
     table_kernel<32, Mode><<<count, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
+        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
+  else if (threads == 64)
+    table_kernel<64, Mode><<<count, 64, shared>>>(model->d_rows, model->n, job->d_header, start,
         job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
   else
     table_kernel<THREADS, Mode><<<count, THREADS, shared>>>(model->d_rows, model->n, job->d_header, start,
@@ -841,16 +848,26 @@ static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, u
     TRY(cudaEventRecord(model->ev[1]));
     TRY(cudaEventSynchronize(model->ev[1]));
     TRY(cudaEventElapsedTime(&ms, model->ev[0], model->ev[1]));
-    if (!model->combined_warm[shape]) {
-      model->combined_warm[shape] = true;
-    } else {
-      model->combined_attempts[shape] += count;
-      model->combined_ms[shape] += ms;
-      const auto *attempts = model->combined_attempts;
-      if (attempts[0] >= TUNE_ATTEMPTS && attempts[1] >= TUNE_ATTEMPTS) {
-        const auto *elapsed = model->combined_ms;
-        model->combined_threads = elapsed[1] / attempts[1] < elapsed[0] / attempts[0] ? 32 : THREADS;
+    if (ms <= 0.f) return 0;
+    const int round = model->combined_trials++ / combined_shape_count;
+    // Round zero warms each shape. Interleaved samples reduce clock and temperature bias.
+    if (round > 0)
+      model->combined_rates[shape][round - 1] = count / ms;
+    if (model->combined_trials == combined_shape_count * (combined_samples + 1)) {
+      int best = model->combined_preferred;
+      float best_rate = 0.f;
+      for (int i = 0; i < combined_shape_count; ++i) {
+        const int k = (model->combined_preferred + i) % combined_shape_count;
+        auto &rates = model->combined_rates[k];
+        std::sort(rates, rates + combined_samples);
+        // Prefer sustained throughput over a fast outlier or a noisy peak.
+        if (rates[1] > best_rate) {
+          best_rate = rates[1];
+          best = k;
+        }
       }
+      model->combined_preferred = best;
+      model->combined_threads = combined_shapes[best];
     }
   }
   return 0;
@@ -1035,6 +1052,10 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
     if (second_status) return second_status;
   }
   return copy_scan_hits(second, hits, nhits);
+}
+
+void neb2t_scan_pin_combined_threads(neb2t_scan *s, int threads) {
+  s->combined_pin = (threads == THREADS || (s->sm6x && (threads == 32 || threads == 64))) ? threads : 0;
 }
 
 int neb2t_scan_combined_threads(const neb2t_scan *s) { return s->combined_threads; }

@@ -776,17 +776,30 @@ static bool combined_selftest(int thr_id, neb2t_scan *first, neb2t_scan *second,
 	std::sort(tickets, tickets + NEB_ST_N, [](const Ticket &a, const Ticket &b) {
 		return le_lt(a.hash, b.hash);
 	});
-	for (uint32_t rank = 0; rank < 2; ++rank) {
-		uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
-		const int rc = neb2t_scan_combined(first, second, header, start, NEB_ST_N,
-		                                  tickets[rank].hash, hits, &nhits);
-		if (rc || nhits != rank + 1 ||
-		    std::find(hits, hits + nhits, tickets[0].nonce) == hits + nhits ||
-		    (rank && std::find(hits, hits + nhits, tickets[rank].nonce) == hits + nhits)) {
-			gpulog(LOG_ERR, thr_id, "nebhash: combined-ticket CPU/CUDA self-test failed (rank %u, CUDA %d)", rank, rc);
-			return false;
+	bool passed = true;
+	const int shapes[] = {128, 32, 64};
+	const int nshape = neb2t_scan_shapes(first) > 1 ? 3 : 1;
+	for (int shape = 0; shape < nshape && passed; ++shape) {
+		const int threads = shapes[shape];
+		neb2t_scan_pin_combined_threads(first, threads);
+		neb2t_scan_pin_combined_threads(second, threads);
+		for (uint32_t rank = 0; rank < 2; ++rank) {
+			uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
+			const int rc = neb2t_scan_combined(first, second, header, start, NEB_ST_N,
+			                                  tickets[rank].hash, hits, &nhits);
+			if (rc || nhits != rank + 1 ||
+			    std::find(hits, hits + nhits, tickets[0].nonce) == hits + nhits ||
+			    (rank && std::find(hits, hits + nhits, tickets[rank].nonce) == hits + nhits)) {
+				gpulog(LOG_ERR, thr_id, "nebhash: combined-ticket CPU/CUDA self-test failed (%d threads, rank %u, CUDA %d)", threads, rank, rc);
+				passed = false;
+				break;
+			}
 		}
 	}
+	neb2t_scan_pin_combined_threads(first, 0);
+	neb2t_scan_pin_combined_threads(second, 0);
+	if (!passed)
+		return false;
 	gpulog(LOG_INFO, thr_id, "nebhash: combined-ticket CPU/CUDA self-test passed");
 	return true;
 }
