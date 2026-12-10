@@ -42,8 +42,8 @@ extern "C" {
  * can report at most MAX_NONCES shares, so the window adapts to the target: about
  * targetdiff / 8 attempts (an expected 1/8 share per call), clamped to
  * [NEB_SCAN_MIN, NEB_SCAN_CAP]. */
-#define NEB_SCAN_MIN    8192
-#define NEB_SCAN_CAP    65536
+#define NEB_SCAN_MIN    16384
+#define NEB_SCAN_CAP    32768
 #define NEB_MAX_HITS    (MAX_NONCES + 1)
 /* In-miner self-test: CPU tickets of this many nonces of a fixed header. */
 #define NEB_ST_N        32
