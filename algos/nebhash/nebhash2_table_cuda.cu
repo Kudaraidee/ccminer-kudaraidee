@@ -555,6 +555,11 @@ struct neb2t_scan {
   uint8_t cached_prefix[64];
   bool prefix_ready;
   TPlan *d_combined_plan;
+  bool combined_plan_ready;
+  int combined_threads;
+  bool combined_warm[2];
+  uint32_t combined_attempts[2];
+  float combined_ms[2];
   uint32_t *d_combined_digests;
 };
 
@@ -771,6 +776,13 @@ static void sparse_digests(neb2t_scan *s, const neb2_arch *A, const SampleGrads 
 }
 
 static int build(neb2t_scan *s, const int8_t *weights) {
+  s->combined_plan_ready = false;
+  s->combined_threads = s->sm6x ? 0 : THREADS;
+  for (int k = 0; k < 2; ++k) {
+    s->combined_warm[k] = false;
+    s->combined_attempts[k] = 0;
+    s->combined_ms[k] = 0.f;
+  }
   const neb2_arch *A = neb2_arch_get(s->arch);
   // the kernel lists the active outputs of a linear layer in a fixed shared array of 32
   for (int i = 0; i < A->nlayers; i++)
@@ -806,6 +818,42 @@ static int build(neb2t_scan *s, const int8_t *weights) {
     s->d_rows_bytes = s->rows.size();
   }
   return (int)cudaMemcpy(s->d_rows, s->rows.data(), s->rows.size(), cudaMemcpyHostToDevice);
+}
+
+// Each combined stage has different register use and tunes independently.
+template <int Mode>
+static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, uint32_t count, uint32_t *digests) {
+  const bool timed = model->pin < 0 && !model->combined_threads && count >= TUNE_MIN;
+  const int shape = model->pin >= 0 ? model->pin
+                   : model->combined_threads ? model->combined_threads == 32
+                   : model->combined_attempts[1] < model->combined_attempts[0];
+  const size_t shared = (size_t)model->plan.shared_words * sizeof(int32_t);
+  if (timed) TRY(cudaEventRecord(model->ev[0]));
+  if (shape)
+    table_kernel<32, Mode><<<count, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
+        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
+  else
+    table_kernel<THREADS, Mode><<<count, THREADS, shared>>>(model->d_rows, model->n, job->d_header, start,
+        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan);
+  TRY(cudaGetLastError());
+  if (timed) {
+    float ms;
+    TRY(cudaEventRecord(model->ev[1]));
+    TRY(cudaEventSynchronize(model->ev[1]));
+    TRY(cudaEventElapsedTime(&ms, model->ev[0], model->ev[1]));
+    if (!model->combined_warm[shape]) {
+      model->combined_warm[shape] = true;
+    } else {
+      model->combined_attempts[shape] += count;
+      model->combined_ms[shape] += ms;
+      const auto *attempts = model->combined_attempts;
+      if (attempts[0] >= TUNE_ATTEMPTS && attempts[1] >= TUNE_ATTEMPTS) {
+        const auto *elapsed = model->combined_ms;
+        model->combined_threads = elapsed[1] / attempts[1] < elapsed[0] / attempts[0] ? 32 : THREADS;
+      }
+    }
+  }
+  return 0;
 }
 
 extern "C" {
@@ -868,6 +916,17 @@ static int upload_job(neb2t_scan *s, const uint8_t *header, const uint8_t *bound
   return 0;
 }
 
+// The device counter can exceed the number of nonces retained in d_hits.
+static int copy_scan_hits(const neb2t_scan *s, uint32_t *hits, uint32_t *nhits) {
+  uint32_t found = 0;
+  TRY(cudaMemcpy(&found, s->d_hits, sizeof found, cudaMemcpyDeviceToHost));
+  const uint32_t copied = found < s->max_hits ? found : s->max_hits;
+  if (copied)
+    TRY(cudaMemcpy(hits, s->d_hits + 1, (size_t)copied * sizeof(*hits), cudaMemcpyDeviceToHost));
+  *nhits = copied;
+  return 0;
+}
+
 #define SPARSE_CHUNK (1u << 22)  // nonces per sparse launch
 
 int neb2t_scan_run_sparse(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, const uint8_t *bound,
@@ -883,13 +942,8 @@ int neb2t_scan_run_sparse(neb2t_scan *s, const uint8_t *header, uint32_t start, 
     TRY(cudaGetLastError());
     done += part;
   }
-  uint32_t found = 0;
-  TRY(cudaMemcpy(&found, s->d_hits, 4, cudaMemcpyDeviceToHost));
-  TRY(cudaMemcpy(evaluated, s->d_eval, 4, cudaMemcpyDeviceToHost));
-  *nhits = found;
-  if (found > 0)
-    TRY(cudaMemcpy(hits, s->d_hits + 1, (size_t)(found < s->max_hits ? found : s->max_hits) * 4, cudaMemcpyDeviceToHost));
-  return 0;
+  TRY(cudaMemcpy(evaluated, s->d_eval, sizeof(*evaluated), cudaMemcpyDeviceToHost));
+  return copy_scan_hits(s, hits, nhits);
 }
 
 int neb2t_scan_sparse_dump(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, uint32_t max,
@@ -954,12 +1008,7 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
       }
     }
   }
-  uint32_t found = 0;
-  TRY(cudaMemcpy(&found, s->d_hits, 4, cudaMemcpyDeviceToHost));
-  *nhits = found;
-  if (found > 0)
-    TRY(cudaMemcpy(hits, s->d_hits + 1, (size_t)(found < s->max_hits ? found : s->max_hits) * 4, cudaMemcpyDeviceToHost));
-  return 0;
+  return copy_scan_hits(s, hits, nhits);
 }
 
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
@@ -970,41 +1019,25 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
   if (!first->d_combined_digests)
     TRY(cudaMalloc(&first->d_combined_digests, (size_t)first->capacity * 32));
   for (neb2t_scan *s : {first, second}) {
-    if (!s->d_combined_plan) TRY(cudaMalloc(&s->d_combined_plan, sizeof s->plan));
-    TRY(cudaMemcpy(s->d_combined_plan, &s->plan, sizeof s->plan, cudaMemcpyHostToDevice));
+    if (!s->combined_plan_ready) {
+      if (!s->d_combined_plan) TRY(cudaMalloc(&s->d_combined_plan, sizeof s->plan));
+      TRY(cudaMemcpy(s->d_combined_plan, &s->plan, sizeof s->plan, cudaMemcpyHostToDevice));
+      s->combined_plan_ready = true;
+    }
   }
   const int st = upload_job(second, header, bound);
   if (st) return st;
   for (uint32_t done = 0; done < count; done += CHUNK) {
     const uint32_t part = count - done < CHUNK ? count - done : CHUNK;
-    const size_t shm0 = (size_t)first->plan.shared_words * 4;
-    const size_t shm1 = (size_t)second->plan.shared_words * 4;
-    const bool warp0 = first->pin >= 0 ? first->pin != 0 : first->threads == 32;
-    const bool warp1 = second->pin >= 0 ? second->pin != 0 : second->threads == 32;
-    uint32_t *digests = first->d_combined_digests;
-    if (warp0)
-      table_kernel<32, 1><<<part, 32, shm0>>>(first->d_rows, first->n, second->d_header, start + done,
-          nullptr, nullptr, 0, second->d_cv, digests, first->d_combined_plan);
-    else
-      table_kernel<THREADS, 1><<<part, THREADS, shm0>>>(first->d_rows, first->n, second->d_header, start + done,
-          nullptr, nullptr, 0, second->d_cv, digests, first->d_combined_plan);
-    TRY(cudaGetLastError());
-    if (warp1)
-      table_kernel<32, 2><<<part, 32, shm1>>>(second->d_rows, second->n, second->d_header, start + done,
-          second->d_bound, second->d_hits, second->max_hits, second->d_cv, digests, second->d_combined_plan);
-    else
-      table_kernel<THREADS, 2><<<part, THREADS, shm1>>>(second->d_rows, second->n, second->d_header, start + done,
-          second->d_bound, second->d_hits, second->max_hits, second->d_cv, digests, second->d_combined_plan);
-    TRY(cudaGetLastError());
+    const int first_status = launch_combined<1>(first, second, start + done, part, first->d_combined_digests);
+    if (first_status) return first_status;
+    const int second_status = launch_combined<2>(second, second, start + done, part, first->d_combined_digests);
+    if (second_status) return second_status;
   }
-  uint32_t found = 0;
-  TRY(cudaMemcpy(&found, second->d_hits, sizeof found, cudaMemcpyDeviceToHost));
-  const uint32_t copied = found < second->max_hits ? found : second->max_hits;
-  if (copied) TRY(cudaMemcpy(hits, second->d_hits + 1, (size_t)copied * sizeof(*hits), cudaMemcpyDeviceToHost));
-  *nhits = copied;
-  return 0;
+  return copy_scan_hits(second, hits, nhits);
 }
 
+int neb2t_scan_combined_threads(const neb2t_scan *s) { return s->combined_threads; }
 int neb2t_scan_threads(const neb2t_scan *s) { return s->threads; }
 int neb2t_scan_shapes(const neb2t_scan *s) { return s->sm6x ? 2 : 1; }
 void neb2t_scan_pin_shape(neb2t_scan *s, int i) { s->pin = i >= 0 && i < neb2t_scan_shapes(s) ? i : -1; }

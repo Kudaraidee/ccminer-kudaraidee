@@ -19,6 +19,7 @@ int neb2t_scan_open(int device, int arch, const uint8_t *values, const uint8_t *
                     uint32_t capacity, uint32_t max_hits, neb2t_scan **out);
 // Builds and uploads the table of another model: one sample evaluation per sample, on every thread of the host.
 int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights);
+// Scan functions report the number of hits copied, at most the handle's max_hits.
 // Scans count nonces from start and reports hits whose ticket is at most bound.
 int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, const uint8_t *bound,
                    uint32_t *hits, uint32_t *nhits);
@@ -39,6 +40,8 @@ int neb2t_scan_sparse_dump(neb2t_scan *s, const uint8_t *header, uint32_t start,
 uint32_t neb2t_scan_active(const neb2t_scan *s);
 // Threads per attempt the scan uses for the current model; 0 while it is still timing both shapes (sm_6x, after each
 // model build; the timed launches are ordinary scans).
+// Combined launch shape for this model, or 0 while tuning.
+int neb2t_scan_combined_threads(const neb2t_scan *s);
 int neb2t_scan_threads(const neb2t_scan *s);
 // Launch shapes the scan may choose between (1, or 2 on sm_6x), and pinning one of them (i = -1: automatic again) so
 // a self-test can check each; a pinned scan does not time its launches.

@@ -79,6 +79,7 @@ struct ScanHandle {
 	int arch = 0;
 	uint8_t model_hash[32];
 	int combined_test_slot = -1;
+	int combined_logged_threads = 0;
 	uint8_t combined_test_hash[32];
 	int logged_threads = 0;  /* launch shape last reported for this model (-D) */
 	/* Per model, the first full-window calls alternate the table and the sparse scan (rates from
@@ -398,6 +399,7 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32], int handle_
 		/* opening the handle already built and uploaded this model */
 		memcpy(ref->model_hash, model_hash, 32);
 		ref->combined_test_slot = -1;
+		ref->combined_logged_threads = 0;
 		ref->calls = ref->mode = 0;
 		ref->rate_table = ref->rate_sparse = ref->frac = 0;
 		scan_selftest(thr_id, ref->h, *m, slot, &ref->sparse_ok);
@@ -415,6 +417,7 @@ bool ensure_scan(int thr_id, int slot, const uint8_t model_hash[32], int handle_
 		}
 		memcpy(ref->model_hash, model_hash, 32);
 		ref->combined_test_slot = -1;
+		ref->combined_logged_threads = 0;
 		ref->logged_threads = 0;
 		ref->calls = ref->mode = 0;
 		ref->rate_table = ref->rate_sparse = ref->frac = 0;
@@ -840,6 +843,15 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		applog(LOG_ERR, "nebhash: combined scan failed on GPU %d (%d)", device_map[thr_id], rc);
 		usleep(1000 * 1000);
 		return -1;
+	}
+
+	for (ScanHandle *scan : {first_scan, second_scan}) {
+		const int threads = neb2t_scan_combined_threads(scan->h);
+		if (neb2t_scan_shapes(scan->h) > 1 && threads && threads != scan->combined_logged_threads) {
+			gpulog(LOG_INFO, thr_id, "nebhash combined slot %d: using %d threads per attempt",
+			       scan == first_scan ? first_slot : second_slot, threads);
+			scan->combined_logged_threads = threads;
+		}
 	}
 
 	*hashes_done = count;
