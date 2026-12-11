@@ -285,6 +285,14 @@ __global__ void classify_combined(const uint32_t *flags, const uint32_t *single,
   }
 }
 
+// Swap one bit of the sample and channel indices within each 16-lane group.
+template <int Shift, uint32_t LowBits>
+static __device__ __forceinline__ uint32_t transpose_activity_step(uint32_t bits, unsigned lane) {
+  const uint32_t other = __shfl_xor_sync(0xffffffffu, bits, Shift);
+  if (lane & Shift) return (bits & (LowBits << Shift)) | ((other >> Shift) & LowBits);
+  return (bits & LowBits) | ((other & LowBits) << Shift);
+}
+
 template <int NT, int Mode = 0, bool DeviceQueue = false>
 __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, uint32_t n,
                                                         const uint32_t *__restrict__ h0, uint32_t start,
@@ -374,7 +382,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         }
       }
     }
-    if (tid < NEB_NB)
+    if (NT != 32 && tid < NEB_NB)
       for (int i = 0; i < plan.nlayers; i++)
         if (plan.kind[i] != LINEAR && plan.am[i] >= 0)
           smask[i][tid] = __ldg((const uint32_t *)(rows + idx[tid] * (uint32_t)plan.row + plan.am[i]));
@@ -388,8 +396,22 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
       active_count[tid] = count;
     }
     // the channel masks: warps 1.. while warp 0 compacts the linear errors; a one-warp block does both in turn
-    if (NT == 32 || tid >= 32) {
-      const int o = NT == 32 ? tid : tid - 32;
+    if (NT == 32) {
+      static_assert(NEB_NB == 16, "channel masks transpose 16 sample positions");
+      const unsigned sample = tid & 15;
+      const unsigned first_channel = tid & 16;
+      for (int i = 0; i < plan.nlayers; ++i) {
+        if (plan.kind[i] == LINEAR || plan.am[i] < 0) continue;
+        uint32_t bits = __ldg(reinterpret_cast<const uint32_t *>(rows + idx[sample] * (uint32_t)plan.row + plan.am[i]));
+        bits = (bits >> first_channel) & 0xffffu;
+        bits = transpose_activity_step<1, 0x5555u>(bits, sample);
+        bits = transpose_activity_step<2, 0x3333u>(bits, sample);
+        bits = transpose_activity_step<4, 0x0f0fu>(bits, sample);
+        bits = transpose_activity_step<8, 0x00ffu>(bits, sample);
+        if (tid < plan.cout[i]) cm[i][tid] = bits;
+      }
+    } else if (tid >= 32) {
+      const int o = tid - 32;
       for (int i = 0; i < plan.nlayers; i++) {
         if (plan.kind[i] == LINEAR || plan.am[i] < 0 || o >= plan.cout[i]) continue;
         uint32_t m = 0;
