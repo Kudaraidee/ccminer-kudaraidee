@@ -189,6 +189,37 @@ static __device__ __forceinline__ void linear_layer_few(const uint8_t *rows, con
   lane[(2 * tid + 1) & 7] += acc1;
 }
 
+// Four aligned input columns for the compact 2–4 draw path.
+static __device__ __forceinline__ void linear_layer_few_quads(const uint8_t *rows, const uint32_t *rb,
+    const int32_t *S, const TPlan &plan, int i, int tid, const int *act, int nact, uint32_t base, uint32_t *lane) {
+  if (!nact) return;
+  const int cin = plan.cin[i], xat = plan.at[i] + plan.cout[i];
+  uint32_t acc[4] = {};
+  for (int q = 4 * tid; q < cin; q += 128) {
+    const uint32_t a = __ldg(reinterpret_cast<const uint32_t *>(rows + rb[0] + xat + q));
+    const uint32_t b = __ldg(reinterpret_cast<const uint32_t *>(rows + rb[1] + xat + q));
+    const uint32_t c = __ldg(reinterpret_cast<const uint32_t *>(rows + rb[2] + xat + q));
+    const uint32_t d = __ldg(reinterpret_cast<const uint32_t *>(rows + rb[3] + xat + q));
+    const uint32_t lo01 = __byte_perm(a, b, 0x5140), lo23 = __byte_perm(c, d, 0x5140);
+    const uint32_t hi01 = __byte_perm(a, b, 0x7362), hi23 = __byte_perm(c, d, 0x7362);
+    const int x[4] = {
+        (int)__byte_perm(lo01, lo23, 0x5410), (int)__byte_perm(lo01, lo23, 0x7632),
+        (int)__byte_perm(hi01, hi23, 0x5410), (int)__byte_perm(hi01, hi23, 0x7632)};
+    for (int j = 0; j < nact; ++j) {
+      const int o = act[j], errors = S[plan.sh_d[i] + 4 * o];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int g = __dp4a(errors, x[k], 0);
+        const int clipped = g < -CLIPV ? -CLIPV : (g > CLIPV ? CLIPV : g);
+        const uint32_t salt = (uint32_t)(o * cin + q + k) + base;
+        acc[k] += ((uint32_t)clipped ^ salt) - salt;
+      }
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) lane[(4 * tid + k) & 7] += acc[k];
+}
+
 // Launch bounds: sm_6x runs 8 blocks of 128 threads per SM (64 registers; this file is built without --maxrregcount,
 // see the build rules) or 32 blocks of 32; sm_75 and newer keep the plain bound.
 #ifndef NEB_SM6X_MINB
@@ -300,7 +331,8 @@ static __device__ __forceinline__ uint32_t transpose_activity_step(uint32_t bits
   return (bits & LowBits) | ((other & LowBits) << Shift);
 }
 
-template <int NT, int Mode = 0, bool DeviceQueue = false, bool ReuseKey = false>
+template <int NT, int Mode = 0, bool DeviceQueue = false, bool ReuseKey = false,
+          bool WideFewLoads = DeviceQueue>
 __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, uint32_t n,
                                                         const uint32_t *__restrict__ h0, uint32_t start,
                                                         const uint32_t *__restrict__ bound, uint32_t *hits,
@@ -321,8 +353,8 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   for (uint32_t work_index = blockIdx.x; work_index < end; work_index += gridDim.x) {
     const uint32_t offset = Mode && queue ? queue[work_index].offset : work_index;
     const uint32_t nonce = start + offset;
-    const uint32_t few_mask = Mode && NT == 32 && queue ? queue[work_index].few_mask : 0u;
-    const int few_count = __popc(few_mask);
+    uint32_t few_mask = Mode && NT == 32 && queue ? queue[work_index].few_mask : 0u;
+    int few_count = __popc(few_mask);
     if (tid < 8) lanes[tid] = 0;
     if (Mode && queue) {
       if (tid < 8) key[tid] = queue[work_index].key[tid];
@@ -363,6 +395,19 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
           finish_table_ticket<Mode>(lanes, key, bound, hits, max_hits, nonce, offset, digests);
         }
         return;
+      }
+      if (ReuseKey && Mode == 2) {
+        const int count = __popc(mask);
+        if (count <= 4) {
+          few_mask = mask;
+          few_count = count;
+          if (tid < 4) {
+            uint32_t selected = mask;
+            for (int b = 0; b < tid && b < count - 1; ++b) selected &= selected - 1;
+            few_rows[tid] = idx[__ffs(selected) - 1] * (uint32_t)plan.row;
+          }
+          __syncwarp();
+        }
       }
     }
     // Row offsets fit in 32 bits for the official dataset (build() rejects a
@@ -438,7 +483,10 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
       const uint32_t base = 7919u * (uint32_t)(i + 1);
       if (plan.kind[i] == LINEAR) {
         if ((plan.cin[i] & 7) == 0 && ((plan.at[i] + plan.cout[i]) & 1) == 0) {
-          if (few_mask) linear_layer_few(rows, few_rows, S, plan, i, tid, active[i], active_count[i], base, lane);
+          if ((WideFewLoads || (ReuseKey && Mode == 2)) && few_mask && ((plan.at[i] + plan.cout[i]) & 3) == 0)
+            linear_layer_few_quads(rows, few_rows, S, plan, i, tid, active[i], active_count[i], base, lane);
+          else if (few_mask)
+            linear_layer_few(rows, few_rows, S, plan, i, tid, active[i], active_count[i], base, lane);
           else linear_layer_pairs<NT>(rows, rb, S, plan, i, tid, active[i], active_count[i], base, lane);
         }
         else if ((plan.cin[i] & 7) == 0)
@@ -1075,7 +1123,7 @@ static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, u
       uint32_t queued;
       TRY(cudaMemcpy(&queued, model->d_combined_queued, sizeof queued, cudaMemcpyDeviceToHost));
       if (queued)
-        table_kernel<32, Mode><<<queued, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
+        table_kernel<32, Mode, false, false, true><<<queued, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
             job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan,
             nullptr, nullptr, model->d_combined_queue);
     }
