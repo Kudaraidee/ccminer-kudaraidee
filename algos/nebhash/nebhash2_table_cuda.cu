@@ -413,7 +413,37 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
           linear_layer<NT, false>(rows, rb, S, plan, i, tid, active[i], active_count[i], base, lane);
       } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-        if (plan.kind[i] == NARROW && plan.am[i] >= 0 && (plan.blk[i] & 7) == 0 && plan.blk[i] <= 64) {
+        if (plan.kind[i] == NARROW && plan.am[i] >= 0 && plan.blk[i] == 40) {
+          // KEP1: three 10-lane groups per warp. Each lane sums four
+          // consecutive factors, keeping the channel mask and sample order.
+          const int ln = tid & 31;
+          const int group = ln / 10, local = ln % 10;
+          uint32_t acc[4] = {};
+          if (group < 3) {
+            for (int o = 3 * (tid >> 5) + group; o < plan.cout[i]; o += 3 * (NT / 32)) {
+              const int f = 40 * o + 4 * local;
+              const uint8_t *rp = rows + plan.at[i] + 2 * f;
+              int sum[4] = {};
+              uint32_t mask = cm[i][o];
+              while (mask) {
+                const int sample = __ffs(mask) - 1;
+                mask &= mask - 1;
+                const uint2 value = __ldg(reinterpret_cast<const uint2 *>(rp + idx[sample] * (uint32_t)plan.row));
+                sum[0] += (int16_t)(value.x & 0xffffu);
+                sum[1] += (int)value.x >> 16;
+                sum[2] += (int16_t)(value.y & 0xffffu);
+                sum[3] += (int)value.y >> 16;
+              }
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                const int clipped = sum[j] < -CLIPV ? -CLIPV : (sum[j] > CLIPV ? CLIPV : sum[j]);
+                acc[j] += (uint32_t)clipped ^ ((uint32_t)(f + j) + base);
+              }
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < 4; ++j) lane[(4 * local + j) & 7] += acc[j];
+        } else if (plan.kind[i] == NARROW && plan.am[i] >= 0 && (plan.blk[i] & 7) == 0 && plan.blk[i] <= 64) {
           // Pascal: one warp per channel, lane ln holds entries f, f + 1 (f = o * blk + 2 * ln), one 32-bit load per
           // sample active in the channel.
           const int ln = tid & 31, half = plan.blk[i] >> 1;
