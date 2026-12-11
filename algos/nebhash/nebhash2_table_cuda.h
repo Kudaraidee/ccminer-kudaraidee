@@ -26,6 +26,11 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
 // Evaluates both models in slot order and compares the combined ticket.
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                         uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits);
+// Combined scan of attempts with at most one active draw in either model.
+// Only complete tickets count toward *evaluated.
+int neb2t_scan_combined_sparse(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
+                               uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits,
+                               uint32_t *evaluated);
 
 // Sparse scan: of the nonces start .. start + count - 1 (no capacity limit), evaluates only the attempts whose
 // 16 draws hold at most one sample with a non-zero gradient (their digest is precomputed), and reports those whose
@@ -38,6 +43,8 @@ int neb2t_scan_sparse_dump(neb2t_scan *s, const uint8_t *header, uint32_t start,
                            uint32_t *nonces, uint8_t *tickets, uint32_t *ndump);
 // Samples of the current model with a non-zero gradient.
 uint32_t neb2t_scan_active(const neb2t_scan *s);
+// Active sample bitmap for the current model, valid until it is replaced or closed.
+const uint32_t *neb2t_scan_flags(const neb2t_scan *s);
 // Threads per attempt the scan uses for the current model; 0 while it is still timing both shapes (sm_6x, after each
 // model build; the timed launches are ordinary scans).
 // Pin a combined launch shape for correctness tests, or pass 0 to resume tuning.
