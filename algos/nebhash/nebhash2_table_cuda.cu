@@ -203,6 +203,13 @@ struct CombinedDraws {
   uint32_t offset, few_mask, key[8], indices[NEB_NB];
 };
 
+static __device__ __forceinline__ void load_combined_key(const uint4 *keys, uint32_t offset, uint32_t *key) {
+  const uint4 lo = __ldg(keys + 2 * offset);
+  const uint4 hi = __ldg(keys + 2 * offset + 1);
+  key[0] = lo.x; key[1] = lo.y; key[2] = lo.z; key[3] = lo.w;
+  key[4] = hi.x; key[5] = hi.y; key[6] = hi.z; key[7] = hi.w;
+}
+
 template <int Mode>
 static __device__ __forceinline__ void finish_table_ticket(
     const uint32_t *lanes, const uint32_t *key, const uint32_t *bound, uint32_t *hits,
@@ -293,14 +300,14 @@ static __device__ __forceinline__ uint32_t transpose_activity_step(uint32_t bits
   return (bits & LowBits) | ((other & LowBits) << Shift);
 }
 
-template <int NT, int Mode = 0, bool DeviceQueue = false>
+template <int NT, int Mode = 0, bool DeviceQueue = false, bool ReuseKey = false>
 __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, uint32_t n,
                                                         const uint32_t *__restrict__ h0, uint32_t start,
                                                         const uint32_t *__restrict__ bound, uint32_t *hits,
                                                         uint32_t max_hits, const uint32_t *__restrict__ cv,
                                                         uint32_t *digests = nullptr, const TPlan *job_plan = nullptr,
                                                         const uint32_t *flags = nullptr, const uint32_t *single = nullptr,
-                                                        const CombinedDraws *queue = nullptr, const uint32_t *queue_count = nullptr) {
+                                                        const CombinedDraws *queue = nullptr, const uint32_t *queue_count = nullptr, uint32_t *keys = nullptr) {
   const TPlan &plan = Mode ? *job_plan : P;
   extern __shared__ int32_t S[];  // per linear layer: cout x 4 words of errors (inputs reloaded from rows)
   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8], few_rows[4];
@@ -326,14 +333,19 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         few_rows[tid] = queue[work_index].indices[__ffs(mask) - 1] * (uint32_t)plan.row;
       }
     } else if (tid == 0) {
-      uint32_t b1[16] = { h0[16], h0[17], h0[18], nonce };
       uint32_t k[8], u[16];
-      blake3_compress(cv, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
+      if (ReuseKey && Mode == 2) {
+        load_combined_key(reinterpret_cast<const uint4 *>(keys), offset, k);
+      } else {
+        uint32_t b1[16] = { h0[16], h0[17], h0[18], nonce };
+        blake3_compress(cv, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
+      }
       for (int i = 0; i < 8; i++) key[i] = k[i];
       chacha8_block(k, u, Mode == 2 ? 1 : 0);
       for (int j = 0; j < NEB_NB; j++) idx[j] = (uint32_t)(((unsigned long long)u[j] * n) >> 32);
     }
     __syncthreads();
+    if (ReuseKey && Mode == 1 && tid < 8) keys[8 * offset + tid] = key[tid];
     // A single active draw has the same digest as that row on its own.
     // Attempts with more active draws still take the full table path.
     if (Mode && NT == 32 && flags) {
@@ -754,7 +766,7 @@ struct neb2t_scan {
   int combined_pin;
   int combined_trials;
   float combined_rates[combined_shape_count][combined_samples];
-  uint32_t *d_combined_digests;
+  uint32_t *d_combined_digests, *d_combined_keys;
   CombinedDraws *d_combined_queue;
   uint32_t *d_combined_queued;
 };
@@ -1013,9 +1025,25 @@ static int build(neb2t_scan *s, const int8_t *weights) {
   return (int)cudaMemcpy(s->d_rows, s->rows.data(), s->rows.size(), cudaMemcpyHostToDevice);
 }
 
+static bool combined_uses_warp(const neb2t_scan *s) {
+  if (!s->sm6x) return false;
+  if (s->combined_pin) return s->combined_pin == 32;
+  if (s->pin >= 0) return s->pin == 1;
+  return s->combined_threads == 32;
+}
+
 // Each combined stage has different register use and tunes independently.
 template <int Mode>
-static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, uint32_t count, uint32_t *digests) {
+static int launch_combined(neb2t_scan *model, neb2t_scan *job, uint32_t start, uint32_t count, uint32_t *digests,
+                           uint32_t *keys) {
+  if (keys) {
+    const size_t shared = (size_t)model->plan.shared_words * sizeof(int32_t);
+    const uint32_t *flags = model->nactive <= model->n / 4 ? model->d_flags : nullptr;
+    table_kernel<32, Mode, false, true><<<count, 32, shared>>>(model->d_rows, model->n, job->d_header, start,
+        job->d_bound, job->d_hits, job->max_hits, job->d_cv, digests, model->d_combined_plan,
+        flags, model->d_dig, nullptr, nullptr, keys);
+    return (int)cudaGetLastError();
+  }
   const bool automatic = !model->combined_pin && model->pin < 0 && !model->combined_threads;
   const bool timed = automatic && count >= TUNE_MIN;
   const int shape = (model->combined_preferred + model->combined_trials) % combined_shape_count;
@@ -1262,11 +1290,19 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
   }
   const int st = upload_job(second, header, bound);
   if (st) return st;
+  uint32_t *keys = nullptr;
+  // The Pascal 16K warp scan bypasses the classifier and previously hashed
+  // the same header independently in both table launches.
+  if (count == 16384 && combined_uses_warp(first) && combined_uses_warp(second)) {
+    if (!first->d_combined_keys)
+      TRY(cudaMalloc(&first->d_combined_keys, (size_t)count * 8 * sizeof(uint32_t)));
+    keys = first->d_combined_keys;
+  }
   for (uint32_t done = 0; done < count; done += CHUNK) {
     const uint32_t part = count - done < CHUNK ? count - done : CHUNK;
-    const int first_status = launch_combined<1>(first, second, start + done, part, first->d_combined_digests);
+    const int first_status = launch_combined<1>(first, second, start + done, part, first->d_combined_digests, keys);
     if (first_status) return first_status;
-    const int second_status = launch_combined<2>(second, second, start + done, part, first->d_combined_digests);
+    const int second_status = launch_combined<2>(second, second, start + done, part, first->d_combined_digests, keys);
     if (second_status) return second_status;
   }
   return copy_scan_hits(second, hits, nhits);
@@ -1296,6 +1332,7 @@ void neb2t_scan_close(neb2t_scan *s) {
   cudaFree(s->d_eval);
   cudaFree(s->d_combined_plan);
   cudaFree(s->d_combined_digests);
+  cudaFree(s->d_combined_keys);
   cudaFree(s->d_combined_queue);
   cudaFree(s->d_combined_queued);
   delete s;
