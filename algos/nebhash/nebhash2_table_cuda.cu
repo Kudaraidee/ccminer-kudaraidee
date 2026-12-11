@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include "nebhash2.h"
@@ -340,6 +342,11 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
                                                         uint32_t *digests = nullptr, const TPlan *job_plan = nullptr,
                                                         const uint32_t *flags = nullptr, const uint32_t *single = nullptr,
                                                         const CombinedDraws *queue = nullptr, const uint32_t *queue_count = nullptr, uint32_t *keys = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  constexpr bool BallotActive = NT == 32;
+#else
+  constexpr bool BallotActive = false;
+#endif
   const TPlan &plan = Mode ? *job_plan : P;
   extern __shared__ int32_t S[];  // per linear layer: cout x 4 words of errors (inputs reloaded from rows)
   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8], few_rows[4];
@@ -420,6 +427,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
     for (int i = 0; i < plan.nlayers; i++) {
       if (plan.kind[i] != LINEAR) continue;
       const bool compact = few_mask && (plan.cin[i] & 7) == 0 && ((plan.at[i] + plan.cout[i]) & 1) == 0;
+      bool used = false;
       for (int o = tid; o < plan.cout[i]; o += NT) {
         if (compact) {
           uint32_t packed = 0;
@@ -429,6 +437,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
           int32_t *s = S + plan.sh_d[i] + 4 * o;
           s[0] = (int32_t)packed;
           s[1] = s[2] = s[3] = 0;
+          if (BallotActive) used = packed != 0;
           continue;
         }
         for (int w = 0; w < 4; w++) {
@@ -436,7 +445,14 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
           for (int b = 0; b < 4; b++)
             v |= (uint32_t)__ldg(&rows[rb[4 * w + b] + plan.at[i] + o]) << (8 * b);
           S[plan.sh_d[i] + 4 * o + w] = (int32_t)v;
+          if (BallotActive) used |= v != 0;
         }
+      }
+      // The lanes that packed the errors already know which outputs are active.
+      if (BallotActive && tid < 32) {
+        const uint32_t mask = __ballot_sync(0xffffffffu, used);
+        if (used) active[i][__popc(mask & ((1u << tid) - 1))] = tid;
+        if (tid == 0) active_count[i] = __popc(mask);
       }
     }
     if (NT != 32 && tid < NEB_NB)
@@ -444,7 +460,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         if (plan.kind[i] != LINEAR && plan.am[i] >= 0)
           smask[i][tid] = __ldg((const uint32_t *)(rows + idx[tid] * (uint32_t)plan.row + plan.am[i]));
     __syncthreads();
-    if (tid < plan.nlayers && plan.kind[tid] == LINEAR) {
+    if (!BallotActive && tid < plan.nlayers && plan.kind[tid] == LINEAR) {
       int count = 0;
       for (int o = 0; o < plan.cout[tid]; o++) {
         const int32_t *d = S + plan.sh_d[tid] + 4 * o;
@@ -785,11 +801,29 @@ __global__ void __launch_bounds__(256) sparse_kernel(const uint32_t *__restrict_
   }
 }
 
-struct neb2t_scan {
-  int device, arch;
-  // sparse scan: bit s of flags = sample s has a non-zero gradient; dig = 8 digest words per sample alone, then the
-  // zero digest at index n
+struct HostData {
+  int arch;
+  uint32_t n;
+  std::vector<uint8_t> values, labels;
+};
+
+struct HostTable {
+  TPlan plan;
+  std::vector<uint8_t> rows;
+  // One activity bit per sample and eight digest words per sample, followed by the zero digest.
   std::vector<uint32_t> flags, dig;
+  uint32_t nactive = 0;
+};
+
+struct HostTableEntry {
+  std::shared_ptr<const HostData> data;
+  std::vector<int8_t> weights;
+  std::mutex build_mutex;
+  std::unique_ptr<const HostTable> table;
+};
+
+struct neb2t_scan {
+  int device;
   uint32_t nactive;
   uint32_t *d_flags, *d_dig, *d_eval;
   bool sm6x;           // compute capability 6.x: the launch shape is measured per model
@@ -801,7 +835,8 @@ struct neb2t_scan {
   int pin;             // >= 0: every launch uses that shape (neb2t_scan_pin_shape), untimed
   TPlan plan;
   uint32_t n, capacity, max_hits;
-  std::vector<uint8_t> values, labels, rows;
+  std::shared_ptr<const HostData> data;
+  std::shared_ptr<HostTableEntry> host_table;
   uint8_t *d_rows;
   size_t d_rows_bytes;
   uint32_t *d_header, *d_bound, *d_hits, *d_cv;
@@ -867,17 +902,17 @@ struct SampleGrads {
 // One evaluation of every sample with neb2_sample_table_row of the C reference (neb2_sample_grad without the linear
 // gradients, which the row never reads: only their factors), on every host thread, recording the range of each
 // convolution layer, so the widths are chosen after a single pass.
-static void sample_grads(neb2t_scan *s, const neb2_arch *A, const int8_t *weights, SampleGrads &sg,
+static void sample_grads(const HostData &data, const neb2_arch *A, const int8_t *weights, SampleGrads &sg,
                          int32_t lo[NEB2_MAX_LAYERS], int32_t hi[NEB2_MAX_LAYERS]) {
   neb2_model *m = (neb2_model *)calloc(1, sizeof *m);
-  m->arch = s->arch;
+  m->arch = data.arch;
   memcpy(m->w, weights, (size_t)A->nweights);
   for (int l = 0; l < A->nlayers; l++) {
     if (A->l[l].kind == NEB2_LINEAR) sg.lin_w += A->l[l].cout + A->l[l].cin;
     else sg.conv_w += A->l[l].nw;
   }
-  sg.conv.assign((size_t)sg.conv_w * s->n, 0);
-  sg.lin.assign((size_t)sg.lin_w * s->n, 0);
+  sg.conv.assign((size_t)sg.conv_w * data.n, 0);
+  sg.lin.assign((size_t)sg.lin_w * data.n, 0);
   unsigned nt = std::thread::hardware_concurrency();
   if (nt == 0) nt = 4;
   std::vector<int32_t> tlo((size_t)nt * NEB2_MAX_LAYERS, 0), thi((size_t)nt * NEB2_MAX_LAYERS, 0);
@@ -887,8 +922,8 @@ static void sample_grads(neb2t_scan *s, const neb2_arch *A, const int8_t *weight
       std::vector<int32_t> g(NEB2_MAX_WEIGHTS);
       std::vector<int8_t> fac(2 * NEB2_MAX_WEIGHTS);
       int32_t *mylo = tlo.data() + (size_t)t * NEB2_MAX_LAYERS, *myhi = thi.data() + (size_t)t * NEB2_MAX_LAYERS;
-      for (uint32_t i = t; i < s->n; i += nt) {
-        neb2_sample_table_row(m, s->values.data() + (size_t)i * A->nin, s->labels[i], g.data(), fac.data());
+      for (uint32_t i = t; i < data.n; i += nt) {
+        neb2_sample_table_row(m, data.values.data() + (size_t)i * A->nin, data.labels[i], g.data(), fac.data());
         int32_t *c = sg.conv.data() + (size_t)i * sg.conv_w;
         int8_t *f = sg.lin.data() + (size_t)i * sg.lin_w;
         const int8_t *fp = fac.data();
@@ -921,17 +956,17 @@ static void sample_grads(neb2t_scan *s, const neb2_arch *A, const int8_t *weight
   }
 }
 
-// Writes the row of every sample in the layout of s->plan from the stored gradients, on every host thread.
-static void pack_rows(neb2t_scan *s, const neb2_arch *A, const SampleGrads &sg) {
-  const TPlan &p = s->plan;
-  s->rows.assign((size_t)p.row * s->n, 0);
+// Writes the row of every sample in the host table layout from the stored gradients, on every host thread.
+static void pack_rows(const HostData &data, HostTable &table, const neb2_arch *A, const SampleGrads &sg) {
+  const TPlan &p = table.plan;
+  table.rows.assign((size_t)p.row * data.n, 0);
   unsigned nt = std::thread::hardware_concurrency();
   if (nt == 0) nt = 4;
   std::vector<std::thread> th;
   for (unsigned t = 0; t < nt; t++)
     th.emplace_back([&, t] {
-      for (uint32_t i = t; i < s->n; i += nt) {
-        uint8_t *row = s->rows.data() + (size_t)i * p.row;
+      for (uint32_t i = t; i < data.n; i += nt) {
+        uint8_t *row = table.rows.data() + (size_t)i * p.row;
         const int32_t *c = sg.conv.data() + (size_t)i * sg.conv_w;
         const int8_t *f = sg.lin.data() + (size_t)i * sg.lin_w;
         for (int l = 0; l < A->nlayers; l++) {
@@ -967,10 +1002,10 @@ static void pack_rows(neb2t_scan *s, const neb2_arch *A, const SampleGrads &sg) 
 // Sparse scan tables: the active flag of every sample, the digest of every active sample alone and the zero digest
 // (index n), as the reference computes them: lane f & 7, f the flat index in the layer, entry clip(G) ^ (f + 7919 *
 // (layer + 1)). An entry of a linear layer is d[o] * x[q].
-static void sparse_digests(neb2t_scan *s, const neb2_arch *A, const SampleGrads &sg) {
-  const uint32_t n = s->n;
-  s->flags.assign((n + 31) / 32, 0u);
-  s->dig.assign((size_t)8 * (n + 1), 0u);
+static void sparse_digests(const HostData &data, HostTable &table, const neb2_arch *A, const SampleGrads &sg) {
+  const uint32_t n = data.n;
+  table.flags.assign((n + 31) / 32, 0u);
+  table.dig.assign((size_t)8 * (n + 1), 0u);
   std::vector<uint8_t> act(n, 0);
   unsigned nt = std::thread::hardware_concurrency();
   if (nt == 0) nt = 4;
@@ -1019,58 +1054,135 @@ static void sparse_digests(neb2t_scan *s, const neb2_arch *A, const SampleGrads 
           fa += L.cout + L.cin;
         }
         act[i] = a;
-        if (a) digest(i, &s->dig[(size_t)8 * i]);
+        if (a) digest(i, &table.dig[(size_t)8 * i]);
       }
     });
   for (auto &x : th) x.join();
-  digest(n, &s->dig[(size_t)8 * n]);
-  s->nactive = 0;
+  digest(n, &table.dig[(size_t)8 * n]);
+  table.nactive = 0;
   for (uint32_t i = 0; i < n; i++) {
-    if (act[i]) { s->flags[i >> 5] |= 1u << (i & 31); s->nactive++; }
-    else memcpy(&s->dig[(size_t)8 * i], &s->dig[(size_t)8 * n], 32);
+    if (act[i]) { table.flags[i >> 5] |= 1u << (i & 31); table.nactive++; }
+    else memcpy(&table.dig[(size_t)8 * i], &table.dig[(size_t)8 * n], 32);
   }
 }
 
-static int build(neb2t_scan *s, const int8_t *weights) {
-  s->combined_plan_ready = false;
-  s->combined_threads = s->sm6x ? 0 : THREADS;
-  s->combined_trials = 0;
-  s->combined_pin = 0;
-  const neb2_arch *A = neb2_arch_get(s->arch);
-  // the kernel lists the active outputs of a linear layer in a fixed shared array of 32
-  for (int i = 0; i < A->nlayers; i++)
-    if (A->l[i].kind == NEB2_LINEAR && A->l[i].cout > 32) return (int)cudaErrorInvalidValue;
+static std::unique_ptr<const HostTable> build_host_table(const HostData &data, const neb2_arch *A,
+                                                        const int8_t *weights) {
+  std::unique_ptr<HostTable> table(new HostTable());
   SampleGrads sg;
   int32_t lo[NEB2_MAX_LAYERS], hi[NEB2_MAX_LAYERS];
-  sample_grads(s, A, weights, sg, lo, hi);
-  // narrowest width that holds every entry of the layer: int8 (dp4a path), else int16, else int32
+  sample_grads(data, A, weights, sg, lo, hi);
+  // Use the narrowest width that holds every entry of the layer.
   int wide[NEB2_MAX_LAYERS] = {0}, n8[NEB2_MAX_LAYERS] = {0};
   for (int i = 0; i < A->nlayers; i++) {
     if (A->l[i].kind == NEB2_LINEAR) continue;
     if (lo[i] >= -128 && hi[i] <= 127) n8[i] = 1;
     else if (lo[i] < -32768 || hi[i] > 32767) wide[i] = 1;
   }
-  make_plan(A, wide, n8, &s->plan);
+  make_plan(A, wide, n8, &table->plan);
+  if ((uint64_t)table->plan.row * data.n > UINT32_MAX) return nullptr;
+  pack_rows(data, *table, A, sg);
+  sparse_digests(data, *table, A, sg);
+  return table;
+}
+
+// Hold weak references so dataset and model tables are released with their final scan handle.
+static std::mutex host_cache_mutex;
+static std::vector<std::weak_ptr<const HostData>> host_datasets;
+static std::vector<std::weak_ptr<HostTableEntry>> host_tables;
+
+static std::shared_ptr<const HostData> shared_host_data(const neb2_arch *A, const uint8_t *values,
+                                                       const uint8_t *labels, uint32_t n) {
+  const size_t bytes = (size_t)n * A->nin;
+  std::lock_guard<std::mutex> lock(host_cache_mutex);
+  for (auto it = host_datasets.begin(); it != host_datasets.end();) {
+    auto data = it->lock();
+    if (!data) {
+      it = host_datasets.erase(it);
+      continue;
+    }
+    if (data->arch == A->id && data->n == n && !memcmp(data->values.data(), values, bytes) &&
+        !memcmp(data->labels.data(), labels, n))
+      return data;
+    ++it;
+  }
+  auto data = std::make_shared<HostData>();
+  data->arch = A->id;
+  data->n = n;
+  data->values.assign(values, values + bytes);
+  data->labels.assign(labels, labels + n);
+  host_datasets.push_back(data);
+  return data;
+}
+
+static std::shared_ptr<HostTableEntry> shared_host_table(const std::shared_ptr<const HostData> &data,
+                                                      const neb2_arch *A, const int8_t *weights) {
+  std::shared_ptr<HostTableEntry> entry;
+  {
+    std::lock_guard<std::mutex> lock(host_cache_mutex);
+    for (auto it = host_tables.begin(); it != host_tables.end();) {
+      auto cached = it->lock();
+      if (!cached) {
+        it = host_tables.erase(it);
+        continue;
+      }
+      if (cached->data == data && !memcmp(cached->weights.data(), weights, (size_t)A->nweights)) {
+        entry = cached;
+        break;
+      }
+      ++it;
+    }
+    if (!entry) {
+      entry = std::make_shared<HostTableEntry>();
+      entry->data = data;
+      entry->weights.assign(weights, weights + A->nweights);
+      host_tables.push_back(entry);
+    }
+  }
+  // Only handles requesting this dataset and model wait for this build.
+  std::lock_guard<std::mutex> lock(entry->build_mutex);
+  if (!entry->table) entry->table = build_host_table(*data, A, entry->weights.data());
+  return entry->table ? entry : nullptr;
+}
+
+static int build(neb2t_scan *s, const int8_t *weights) {
+  const neb2_arch *A = neb2_arch_get(s->data->arch);
+  // The kernel lists the active outputs of a linear layer in a fixed shared array of 32.
+  for (int i = 0; i < A->nlayers; i++)
+    if (A->l[i].kind == NEB2_LINEAR && A->l[i].cout > 32) return (int)cudaErrorInvalidValue;
+  const auto entry = shared_host_table(s->data, A, weights);
+  if (!entry) return (int)cudaErrorInvalidValue;
+  const HostTable &table = *entry->table;
+
+  TRY(cudaSetDevice(s->device));
+  if (!s->d_flags) TRY(cudaMalloc(&s->d_flags, table.flags.size() * sizeof(uint32_t)));
+  if (!s->d_dig) TRY(cudaMalloc(&s->d_dig, table.dig.size() * sizeof(uint32_t)));
+  // Reuse the GPU buffers where possible. A failed upload leaves the handle unavailable until a retry succeeds.
+  s->host_table.reset();
+  if (table.rows.size() != s->d_rows_bytes) {
+    TRY(cudaFree(s->d_rows));
+    s->d_rows = nullptr;
+    s->d_rows_bytes = 0;
+    TRY(cudaMalloc(&s->d_rows, table.rows.size()));
+    s->d_rows_bytes = table.rows.size();
+  }
+  TRY(cudaMemcpy(s->d_flags, table.flags.data(), table.flags.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  TRY(cudaMemcpy(s->d_dig, table.dig.data(), table.dig.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  TRY(cudaMemcpy(s->d_rows, table.rows.data(), table.rows.size(), cudaMemcpyHostToDevice));
+
+  s->host_table = entry;
+  s->plan = table.plan;
+  s->nactive = table.nactive;
+  s->combined_plan_ready = false;
+  s->combined_threads = s->sm6x ? 0 : THREADS;
+  s->combined_trials = 0;
+  s->combined_pin = 0;
   s->threads = s->sm6x ? 0 : THREADS;
   s->tune_warm = 1;
   s->tune_n[0] = s->tune_n[1] = 0;
   s->tune_ms[0] = s->tune_ms[1] = 0.f;
   s->pin = -1;
-  pack_rows(s, A, sg);
-  sparse_digests(s, A, sg);
-  if (s->rows.size() > UINT32_MAX) return (int)cudaErrorInvalidValue;
-  TRY(cudaSetDevice(s->device));
-  if (!s->d_flags) TRY(cudaMalloc(&s->d_flags, s->flags.size() * 4));
-  if (!s->d_dig) TRY(cudaMalloc(&s->d_dig, s->dig.size() * 4));
-  TRY(cudaMemcpy(s->d_flags, s->flags.data(), s->flags.size() * 4, cudaMemcpyHostToDevice));
-  TRY(cudaMemcpy(s->d_dig, s->dig.data(), s->dig.size() * 4, cudaMemcpyHostToDevice));
-  if (s->rows.size() != s->d_rows_bytes) {
-    cudaFree(s->d_rows);
-    s->d_rows = NULL;
-    TRY(cudaMalloc(&s->d_rows, s->rows.size()));
-    s->d_rows_bytes = s->rows.size();
-  }
-  return (int)cudaMemcpy(s->d_rows, s->rows.data(), s->rows.size(), cudaMemcpyHostToDevice);
+  return 0;
 }
 
 static bool combined_uses_warp(const neb2t_scan *s) {
@@ -1175,12 +1287,10 @@ int neb2t_scan_open(int device, int arch, const uint8_t *values, const uint8_t *
   if (!A || n == 0 || capacity == 0 || max_hits == 0) return (int)cudaErrorInvalidValue;
   neb2t_scan *s = new neb2t_scan();
   s->device = device;
-  s->arch = arch;
   s->n = n;
   s->capacity = capacity;
   s->max_hits = max_hits;
-  s->values.assign(values, values + (size_t)n * A->nin);
-  s->labels.assign(labels, labels + n);
+  s->data = shared_host_data(A, values, labels, n);
   s->d_rows = NULL;
   s->d_rows_bytes = 0;
   s->d_header = s->d_bound = s->d_hits = NULL;
@@ -1214,6 +1324,7 @@ int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights) { return build(s,
 
 // header, its BLAKE3 prefix (cached), the bound and a cleared hit count
 static int upload_job(neb2t_scan *s, const uint8_t *header, const uint8_t *bound) {
+  if (!s->host_table) return (int)cudaErrorInvalidValue;
   TRY(cudaSetDevice(s->device));
   TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
   if (!s->prefix_ready || memcmp(s->cached_prefix, header, 64) != 0) {
@@ -1281,11 +1392,11 @@ int neb2t_scan_sparse_dump(neb2t_scan *s, const uint8_t *header, uint32_t start,
   return (int)e;
 }
 
-uint32_t neb2t_scan_active(const neb2t_scan *s) { return s->nactive; }
+uint32_t neb2t_scan_active(const neb2t_scan *s) { return s->host_table ? s->nactive : 0; }
 
 int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, const uint8_t *bound, uint32_t *hits,
                   uint32_t *nhits) {
-  if (count == 0 || count > s->capacity) return (int)cudaErrorInvalidValue;
+  if (!s->host_table || count == 0 || count > s->capacity) return (int)cudaErrorInvalidValue;
   TRY(cudaSetDevice(s->device));
   TRY(cudaMemcpyToSymbol(P, &s->plan, sizeof s->plan));
   const int st = upload_job(s, header, bound);
@@ -1324,7 +1435,8 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
 
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                         uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits) {
-  if (!count || count > first->capacity || count > second->capacity || first->device != second->device)
+  if (!first->host_table || !second->host_table || !count || count > first->capacity || count > second->capacity ||
+      first->device != second->device)
     return (int)cudaErrorInvalidValue;
   TRY(cudaSetDevice(first->device));
   if (!first->d_combined_digests)

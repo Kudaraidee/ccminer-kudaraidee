@@ -14,10 +14,10 @@ extern "C" {
 typedef struct neb2t_scan neb2t_scan;
 
 // Values contains n x nin entries in 0..7, labels contains n entries in 0..1, and weights are in model order.
-// The handle keeps a copy of values and labels and builds the model table.
+// Handles with identical dataset contents and weights share the host table. Each device gets its own copy.
 int neb2t_scan_open(int device, int arch, const uint8_t *values, const uint8_t *labels, uint32_t n, const int8_t *weights,
                     uint32_t capacity, uint32_t max_hits, neb2t_scan **out);
-// Builds and uploads the table of another model: one sample evaluation per sample, on every thread of the host.
+// Reuses or builds the shared host table for these weights and uploads it on this handle's device.
 int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights);
 // Scan functions report the number of hits copied, at most the handle's max_hits.
 // Scans count nonces from start and reports hits whose ticket is at most bound.
