@@ -236,8 +236,10 @@ struct CombinedDraws {
   uint32_t offset, few_mask, key[8], indices[NEB_NB];
 };
 
+constexpr uint32_t sparse_chunk = 1u << 16;
 struct SparseDraws {
-  uint32_t offset, other_sample, few_mask;
+  uint16_t offset, few_mask;  // Chunk-relative nonce and mask of the 16 draws.
+  uint32_t other_sample, key[8], indices[NEB_NB];
 };
 
 // Table modes 1 and 2 write digest 0 and finish the combined ticket.
@@ -332,17 +334,18 @@ __global__ void classify_combined(const uint32_t *flags, const uint32_t *single,
   }
 }
 
-// Select attempts with a precomputed digest for either model, retaining
-// the bitmap for short linear paths in the model still requiring a walk.
+// Select attempts with a precomputed digest for either model. Queue the key,
+// draw indices, and short linear mask for the model that still needs a walk.
 template <int Counter>
 static __device__ __forceinline__ uint32_t sparse_draws(const uint32_t *key, const uint32_t *flags,
-    uint32_t n, uint32_t &sample) {
+    uint32_t n, uint32_t &sample, uint32_t *indices) {
   uint32_t words[16], mask = 0;
   chacha8_block(key, words, Counter);
   sample = n;
 #pragma unroll
   for (int i = 0; i < NEB_NB; ++i) {
     const uint32_t index = __umulhi(words[i], n);
+    indices[i] = index;
     if ((__ldg(flags + (index >> 5)) >> (index & 31)) & 1u) {
       mask |= 1u << i;
       sample = index;
@@ -355,10 +358,11 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
     const uint32_t *flags0, uint32_t *dig0, uint32_t n0,
     const uint32_t *flags1, const uint32_t *dig1, uint32_t n1,
     const uint32_t *header, const uint32_t *cv, uint32_t start, uint32_t count,
-    const uint32_t *bound, uint32_t *hits, uint32_t max_hits, uint32_t *evaluated,
-    SparseDraws *queue0, SparseDraws *queue1, uint32_t *queued) {
+    const uint32_t *bound, uint32_t *hits, uint32_t max_hits,
+    SparseDraws *queue_front, SparseDraws *queue_back, uint32_t *counts) {
   const uint32_t offset = blockIdx.x * blockDim.x + threadIdx.x;
   uint32_t key[8], sample0 = n0, sample1 = n1;
+  uint32_t indices0[NEB_NB], indices1[NEB_NB];
   uint32_t mask0 = 0, mask1 = 0;
   int active0 = 0, active1 = 0;
   if (offset < count) {
@@ -367,21 +371,21 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
 #pragma unroll
     for (int i = 0; i < 8; ++i) prefix[i] = __ldg(cv + i);
     blake3_compress(prefix, tail, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, key);
-    mask0 = sparse_draws<0>(key, flags0, n0, sample0);
-    mask1 = sparse_draws<1>(key, flags1, n1, sample1);
+    mask0 = sparse_draws<0>(key, flags0, n0, sample0, indices0);
+    mask1 = sparse_draws<1>(key, flags1, n1, sample1, indices1);
     active0 = __popc(mask0);
     active1 = __popc(mask1);
   }
 
   const bool walk0 = offset < count && active0 > 1 && active1 <= 1;
   const bool walk1 = offset < count && active1 > 1 && active0 <= 1;
+  const bool direct = offset < count && active0 <= 1 && active1 <= 1;
   const uint32_t queue_mask0 = __ballot_sync(0xffffffffu, walk0);
   const uint32_t queue_mask1 = __ballot_sync(0xffffffffu, walk1);
-  const uint32_t selected = __ballot_sync(0xffffffffu, offset < count && (active0 <= 1 || active1 <= 1));
+  const uint32_t direct_mask = __ballot_sync(0xffffffffu, direct);
   const unsigned lane = threadIdx.x & 31;
-  if (lane == 0 && selected) atomicAdd(evaluated, (uint32_t)__popc(selected));
-  if (offset >= count) return;
-  if (active0 <= 1 && active1 <= 1) {
+  if (lane == 0 && direct_mask) atomicAdd(counts + 2, (uint32_t)__popc(direct_mask));
+  if (direct) {
     uint32_t digest[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) digest[i] = __ldg(dig1 + 8 * sample1 + i);
@@ -389,9 +393,14 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
   } else if (walk0 || walk1) {
     const uint32_t mask = walk0 ? queue_mask0 : queue_mask1;
     const unsigned leader = __ffs(mask) - 1;
-    uint32_t base = lane == leader ? atomicAdd(queued + (walk0 ? 0 : 1), __popc(mask)) : 0u;
+    uint32_t base = lane == leader ? atomicAdd(counts + (walk0 ? 0 : 1), __popc(mask)) : 0u;
     base = __shfl_sync(mask, base, leader);
-    SparseDraws &out = (walk0 ? queue0 : queue1)[base + __popc(mask & ((1u << lane) - 1))];
+    const uint32_t position = base + __popc(mask & ((1u << lane) - 1));
+    SparseDraws &out = walk0 ? *(queue_front + position) : *(queue_back - position);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out.key[i] = key[i];
+#pragma unroll
+    for (int i = 0; i < NEB_NB; ++i) out.indices[i] = walk0 ? indices0[i] : indices1[i];
     out.offset = offset;
     out.other_sample = walk0 ? sample1 : sample0;
     out.few_mask = walk0 ? (active0 <= 4 ? mask0 : 0u) : (active1 <= 4 ? mask1 : 0u);
@@ -433,18 +442,22 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
   const uint32_t end = DeviceQueue ? __ldg(queue_count) : blockIdx.x + 1;
   for (uint32_t work_index = blockIdx.x; work_index < end; work_index += gridDim.x) {
     const CombinedDraws *draws = Mode >= 1 && Mode <= 2 && queue ? queue + work_index : nullptr;
-    const uint32_t offset = Mode >= 3 ? sparse_queue[work_index].offset : (draws ? draws->offset : work_index);
+    const SparseDraws *sparse_draw = Mode == 3 ? sparse_queue + work_index
+                                   : Mode == 4 ? sparse_queue - work_index : nullptr;
+    const uint32_t offset = Mode >= 3 ? sparse_draw->offset : (draws ? draws->offset : work_index);
     const uint32_t nonce = start + offset;
-    uint32_t few_mask = NT != 32 ? 0u : Mode >= 3 ? sparse_queue[work_index].few_mask : (draws ? draws->few_mask : 0u);
+    uint32_t few_mask = NT != 32 ? 0u : Mode >= 3 ? sparse_draw->few_mask : (draws ? draws->few_mask : 0u);
     int few_count = __popc(few_mask);
     if (tid < 8) lanes[tid] = 0;
-    if (draws) {
-      if (tid < 8) key[tid] = draws->key[tid];
-      if (tid < NEB_NB) idx[tid] = draws->indices[tid];
+    if (Mode >= 3 || draws) {
+      const uint32_t *draw_key = Mode >= 3 ? sparse_draw->key : draws->key;
+      const uint32_t *indices = Mode >= 3 ? sparse_draw->indices : draws->indices;
+      if (tid < 8) key[tid] = draw_key[tid];
+      if (tid < NEB_NB) idx[tid] = indices[tid];
       if (few_mask && tid < 4) {
-        uint32_t mask = few_mask;
-        for (int i = 0; i < tid && i < few_count - 1; ++i) mask &= mask - 1;
-        few_rows[tid] = draws->indices[__ffs(mask) - 1] * (uint32_t)plan.row;
+        uint32_t selected = few_mask;
+        for (int b = 0; b < tid && b < few_count - 1; ++b) selected &= selected - 1;
+        few_rows[tid] = indices[__ffs(selected) - 1] * (uint32_t)plan.row;
       }
     } else if (tid == 0) {
       uint32_t k[8], u[16];
@@ -455,19 +468,11 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         blake3_compress(cv, b1, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, k);
       }
       for (int i = 0; i < 8; i++) key[i] = k[i];
-      chacha8_block(k, u, Mode == 2 || Mode == 4 ? 1 : 0);
+      chacha8_block(k, u, Mode == 2 ? 1 : 0);
       for (int j = 0; j < NEB_NB; j++) idx[j] = (uint32_t)(((unsigned long long)u[j] * n) >> 32);
     }
     __syncthreads();
     if (ReuseKey && Mode == 1 && tid < 8) keys[8 * offset + tid] = key[tid];
-    if (Mode >= 3 && NT == 32 && few_mask) {
-      if (tid < 4) {
-        uint32_t selected = few_mask;
-        for (int b = 0; b < tid && b < few_count - 1; ++b) selected &= selected - 1;
-        few_rows[tid] = idx[__ffs(selected) - 1] * (uint32_t)plan.row;
-      }
-      __syncwarp();
-    }
     // A single active draw has the same digest as that row on its own.
     // Attempts with more active draws still take the full table path.
     if (Mode >= 1 && Mode <= 2 && NT == 32 && flags) {
@@ -821,7 +826,7 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
     }
     if (tid == 0)
       finish_table_ticket<Mode>(lanes, key, bound, hits, max_hits, nonce,
-                                Mode >= 3 ? sparse_queue[work_index].other_sample : offset, digests);
+                                Mode >= 3 ? sparse_draw->other_sample : offset, digests);
     // All lanes must finish reading shared data before the next queued item.
     if (DeviceQueue) __syncthreads();
   }
@@ -936,8 +941,9 @@ struct neb2t_scan {
   uint32_t *d_combined_digests, *d_combined_keys;
   CombinedDraws *d_combined_queue;
   uint32_t *d_combined_queued;
-  SparseDraws *d_sparse_queues;
-  uint32_t *d_sparse_queued;
+  SparseDraws *d_sparse_queue;
+  uint32_t sparse_capacity;
+  uint32_t *d_sparse_counts;
 };
 
 #define TRY(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) return (int)e_; } while (0)
@@ -1569,53 +1575,63 @@ int neb2t_scan_combined_sparse(neb2t_scan *first, neb2t_scan *second, const uint
   if (!first->host_table || !second->host_table || !count || first->device != second->device)
     return (int)cudaErrorInvalidValue;
   TRY(cudaSetDevice(first->device));
-  constexpr uint32_t sparse_chunk = 1u << 16;
-  // Allocate room for every nonce in either queue, even when all select the same model.
-  if (!first->d_sparse_queues)
-    TRY(cudaMalloc(&first->d_sparse_queues, 2 * sparse_chunk * sizeof(SparseDraws)));
-  if (!first->d_sparse_queued)
-    TRY(cudaMalloc(&first->d_sparse_queued, 2 * sizeof(uint32_t)));
+  const uint32_t needed = std::min(count, sparse_chunk);
+  if (first->sparse_capacity < needed) {
+    uint32_t capacity = std::max(1u, first->sparse_capacity);
+    while (capacity < needed)
+      capacity *= 2;
+    TRY(cudaFree(first->d_sparse_queue));
+    first->d_sparse_queue = nullptr;
+    first->sparse_capacity = 0;
+    TRY(cudaMalloc(&first->d_sparse_queue, capacity * sizeof(SparseDraws)));
+    first->sparse_capacity = capacity;
+  }
+  // The two queues grow from opposite ends of the allocation. At most one
+  // entry is queued per nonce, so neither queue can overwrite the other.
+  SparseDraws *q0 = first->d_sparse_queue, *q1 = q0 + first->sparse_capacity - 1;
+  uint32_t counts[3];  // Two queued walk counts, then the direct ticket count.
+  if (!first->d_sparse_counts)
+    TRY(cudaMalloc(&first->d_sparse_counts, sizeof counts));
   TRY(upload_combined_plans(first, second));
   const int st = upload_job(second, header, bound);
   if (st) return st;
-  TRY(cudaMemset(second->d_eval, 0, sizeof(uint32_t)));
-  SparseDraws *q0 = first->d_sparse_queues, *q1 = q0 + sparse_chunk;
+  uint32_t evaluated_total = 0;
   for (uint32_t done = 0; done < count;) {
     const uint32_t part = std::min(count - done, sparse_chunk);
-    TRY(cudaMemset(first->d_sparse_queued, 0, 2 * sizeof(uint32_t)));
+    TRY(cudaMemset(first->d_sparse_counts, 0, sizeof counts));
     select_combined_sparse<<<(part + 127) / 128, 128>>>(first->d_flags, first->d_dig, first->n,
         second->d_flags, second->d_dig, second->n, second->d_header, second->d_cv, start + done, part,
-        second->d_bound, second->d_hits, second->max_hits, second->d_eval, q0, q1, first->d_sparse_queued);
+        second->d_bound, second->d_hits, second->max_hits, q0, q1, first->d_sparse_counts);
     TRY(cudaGetLastError());
-    uint32_t queued[2];
-    TRY(cudaMemcpy(queued, first->d_sparse_queued, sizeof queued, cudaMemcpyDeviceToHost));
-    if (queued[0]) {
+    TRY(cudaMemcpy(counts, first->d_sparse_counts, sizeof counts, cudaMemcpyDeviceToHost));
+    evaluated_total += counts[0] + counts[1] + counts[2];
+    if (counts[0]) {
       const size_t shared0 = (size_t)first->plan.shared_words * sizeof(int32_t);
       if (first->sm6x)
-        table_kernel<32, 3, false, false, true><<<queued[0], 32, shared0>>>(first->d_rows, first->n, second->d_header,
+        table_kernel<32, 3, false, false, true><<<counts[0], 32, shared0>>>(first->d_rows, first->n, second->d_header,
             start + done, second->d_bound, second->d_hits, second->max_hits, second->d_cv, second->d_dig,
             first->d_combined_plan, nullptr, nullptr, nullptr, nullptr, nullptr, q0);
       else
-        table_kernel<THREADS, 3><<<queued[0], THREADS, shared0>>>(first->d_rows, first->n, second->d_header,
+        table_kernel<THREADS, 3><<<counts[0], THREADS, shared0>>>(first->d_rows, first->n, second->d_header,
             start + done, second->d_bound, second->d_hits, second->max_hits, second->d_cv, second->d_dig,
             first->d_combined_plan, nullptr, nullptr, nullptr, nullptr, nullptr, q0);
       TRY(cudaGetLastError());
     }
-    if (queued[1]) {
+    if (counts[1]) {
       const size_t shared1 = (size_t)second->plan.shared_words * sizeof(int32_t);
       if (second->sm6x)
-        table_kernel<32, 4, false, false, true><<<queued[1], 32, shared1>>>(second->d_rows, second->n, second->d_header,
+        table_kernel<32, 4, false, false, true><<<counts[1], 32, shared1>>>(second->d_rows, second->n, second->d_header,
             start + done, second->d_bound, second->d_hits, second->max_hits, second->d_cv, first->d_dig,
             second->d_combined_plan, nullptr, nullptr, nullptr, nullptr, nullptr, q1);
       else
-        table_kernel<THREADS, 4><<<queued[1], THREADS, shared1>>>(second->d_rows, second->n, second->d_header,
+        table_kernel<THREADS, 4><<<counts[1], THREADS, shared1>>>(second->d_rows, second->n, second->d_header,
             start + done, second->d_bound, second->d_hits, second->max_hits, second->d_cv, first->d_dig,
             second->d_combined_plan, nullptr, nullptr, nullptr, nullptr, nullptr, q1);
       TRY(cudaGetLastError());
     }
     done += part;
   }
-  TRY(cudaMemcpy(evaluated, second->d_eval, sizeof(*evaluated), cudaMemcpyDeviceToHost));
+  *evaluated = evaluated_total;
   return copy_scan_hits(second, hits, nhits);
 }
 
@@ -1648,8 +1664,8 @@ void neb2t_scan_close(neb2t_scan *s) {
   cudaFree(s->d_combined_keys);
   cudaFree(s->d_combined_queue);
   cudaFree(s->d_combined_queued);
-  cudaFree(s->d_sparse_queues);
-  cudaFree(s->d_sparse_queued);
+  cudaFree(s->d_sparse_queue);
+  cudaFree(s->d_sparse_counts);
   delete s;
 }
 
