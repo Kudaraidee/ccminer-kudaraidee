@@ -9,7 +9,7 @@ endif
 
 EXTRA_DIST		= autogen.sh README.md README.txt LICENSE.txt \
 			  ccminer-kudaraidee.sln ccminer-kudaraidee.vcxproj ccminer-kudaraidee.vcxproj.filters \
-			  ccminer-kudaraidee-cuda12.vcxproj \
+			  ccminer-kudaraidee-cuda12.vcxproj algos/hoohash/gen_fx_consts.py \
 			  compat/gettimeofday.c compat/getopt/getopt_long.c compat/glibc_compat.h compat/glibc_fmod_compat.s
 
 SUBDIRS = compat
@@ -58,7 +58,7 @@ ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  algos/progpow_multi/ppmulti_core.cpp \
 			  algos/progpow_multi/ppmulti_bridge.cpp \
 			  algos/hoohash/cuda_hoohashv110.cu algos/hoohash/hoohash.cu \
-			  algos/hoohash/hoohash_device.cuh algos/hoohash/hoosat_ref.h \
+			  algos/hoohash/hoohash_device.cuh algos/hoohash/hoohash_fx.cuh algos/hoohash/hoosat_ref.h \
 			  algos/evohash/evohash.cu \
 			  algos/ghostrider/ghostrider.cu \
 			  algos/mike/mike.cu algos/mike/mike_hash.cpp \
@@ -267,7 +267,8 @@ algos/equihash/cuda_equi24b_192.o: algos/equihash/cuda_equi24b_192.cu algos/equi
 
 # HoohashV110 device TU: consensus-critical strict FP (must match the glibc oracle).
 # No fast-math; disable FMA contraction; precise div/sqrt; no flush-to-zero.
-algos/hoohash/cuda_hoohashv110.o: algos/hoohash/cuda_hoohashv110.cu
+algos/hoohash/cuda_hoohashv110.o: algos/hoohash/cuda_hoohashv110.cu \
+		algos/hoohash/hoohash_fx.cuh algos/hoohash/hoohash_device.cuh
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 --fmad=false --prec-div=true --prec-sqrt=true --ftz=false -o $@ -c $<
 
 algos/hoohash/hoohash.o: algos/hoohash/hoohash.cu algos/hoohash/hoosat_ref.h

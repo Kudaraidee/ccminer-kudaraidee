@@ -141,6 +141,18 @@ the CUDA launch. After a successful scan, the cursor holds the last scanned
 nonce so the miner loop starts the next batch at the following nonce when the
 job is unchanged.
 
+## NEB native work protocol
+
+Use `stratum+neb://HOST:PORT` for binary NEB over TCP or
+`stratum+nebs://HOST:PORT` for binary NEB over TLS. Use the endpoint the pool
+provides for this protocol and pass `-a nebhash -u ADDRESS.WORKER` with the
+usual NEB dataset. `stratum+nebs://` uses the same certificate checks and
+`--cert` option as other TLS pool connections.
+
+The node sends model and job frames. The miner reports shares on the job's
+reference header with zero extranonce. Share frames have no acknowledgement.
+Block submissions receive a result frame.
+
 ## Usage
 
 ```bash

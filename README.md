@@ -256,6 +256,9 @@ Nebhash
 -------
 
 `-a nebhash` mines NEB's `neb-pool/1` protocol (KEP1 convolutional model scan).
+NEB pools that use the native binary work protocol accept `stratum+neb://`
+(TCP) or `stratum+nebs://` (TLS). See the [NEB guide](algos/nebhash/README.md).
+
 The dataset file is consensus-pinned: download `neb-datasets.bin` from the NEB
 release page (verify it with `SHA256SUMS`), place it next to the binary or pass
 `--neb-dataset=/path/to/neb-datasets.bin`. The HiveOS release archive already

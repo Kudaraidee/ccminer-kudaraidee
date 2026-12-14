@@ -11,6 +11,7 @@
 
 //#define _GNU_SOURCE
 #include <ccminer-config.h>
+#include <atomic>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -553,7 +554,9 @@ static json_t *json_rpc_call(CURL *curl, const char *url,
 	if (want_stratum && hi.stratum_url &&
 	    (!strncasecmp(hi.stratum_url, "stratum+tcp://", 14) ||
 	     !strncasecmp(hi.stratum_url, "stratum+ssl://", 14) ||
-	     !strncasecmp(hi.stratum_url, "stratum+tcps://", 15)) &&
+	     !strncasecmp(hi.stratum_url, "stratum+tcps://", 15) ||
+	     !strncasecmp(hi.stratum_url, "stratum+neb://", 14) ||
+	     !strncasecmp(hi.stratum_url, "stratum+nebs://", 15)) &&
 	    !(opt_proxy && opt_proxy_type == CURLPROXY_HTTP)) {
 		have_stratum = true;
 		tq_push(thr_info[stratum_thr_id].q, hi.stratum_url);
@@ -974,12 +977,10 @@ static void xhash_diff_to_target(unsigned char target_be[32], double diff)
 #define socket_blocks() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 
-static bool send_line(struct stratum_ctx *sctx, char *s)
+static bool send_bytes(struct stratum_ctx *sctx, const char *s, ssize_t len)
 {
-	ssize_t len, sent = 0;
-
-	len = (ssize_t)strlen(s);
-	s[len++] = '\n';
+	ssize_t sent = 0;
+	if (!sctx->curl) return false;
 
 	while (len > 0) {
 		struct timeval timeout = {0, 0};
@@ -1016,9 +1017,31 @@ static bool send_line(struct stratum_ctx *sctx, char *s)
 	return true;
 }
 
+/* caller holds stratum_sock_lock; s must have room for the '\n' */
+static bool send_line(struct stratum_ctx *sctx, char *s)
+{
+	ssize_t len = (ssize_t)strlen(s);
+	s[len++] = '\n';
+	return send_bytes(sctx, s, len);
+}
+
+/* NEB native work protocol (stratum+neb:// / stratum+nebs://), defined below */
+static std::atomic<bool> nebw_on{false};
+static char *nebw_recv_line(struct stratum_ctx *sctx);
+static bool nebw_have_frame(void);
+static ssize_t nebw_fill(struct stratum_ctx *sctx);
+
 bool stratum_send_line(struct stratum_ctx *sctx, char *s)
 {
 	bool ret = false;
+
+	/* a native NEB session speaks binary frames only; a JSON line would
+	 * make the pool close the session */
+	if (nebw_on) {
+		if (opt_debug)
+			applog(LOG_DEBUG, "NEB work protocol: not sent: %s", s);
+		return true;
+	}
 
 	if (opt_protocol)
 		applog(LOG_DEBUG, "> %s", s);
@@ -1047,6 +1070,8 @@ static bool socket_full(curl_socket_t sock, int timeout)
 bool stratum_socket_full(struct stratum_ctx *sctx, int timeout)
 {
 	if (!sctx->sockbuf) return false;
+	if (nebw_on)
+		return nebw_have_frame() || nebw_fill(sctx) != 0 || socket_full(sctx->sock, timeout);
 	return strlen(sctx->sockbuf) || socket_full(sctx->sock, timeout);
 }
 
@@ -1074,6 +1099,8 @@ char *stratum_recv_line(struct stratum_ctx *sctx)
 
 	if (!sctx->sockbuf)
 		return NULL;
+	if (nebw_on)
+		return nebw_recv_line(sctx);
 
 	if (!strstr(sctx->sockbuf, "\n")) {
 		bool ret = true;
@@ -1146,6 +1173,494 @@ out:
 	return sret;
 }
 
+/* ---- NEB native work protocol: stratum+neb:// (TCP) and stratum+nebs:// (TLS) ----
+ * The node's work service (NEB spec/node.md section 7.1, spec/combined-ticket.md
+ * section 6), which pools such as AriaPool serve publicly. Frames are
+ * LE32(length) || type || payload, length counting type and payload. The server
+ * sends one Model frame per slot and then a Job; the miner names itself with
+ * Hello ("address.worker"), reports shares of the job's reference header (zero
+ * extranonce, time_start) with Share frames, which get no answer, and solutions
+ * with Submit frames, answered by a Result frame. Each received frame becomes the
+ * neb-pool/1 JSON line that the handlers below already parse, so the job, model
+ * and scan code is shared with stratum+tcp://. */
+
+#define NEBW_MAX_FRAME   2097152u   /* spec: length 1 .. 2 MiB */
+#define NEBW_MAX_MODELS  2          /* NEB mainnet K */
+#define NEBW_JOBS        16         /* block targets of recent jobs, for submit */
+#define NEBW_PENDING     32         /* Submit frames waiting for their Result */
+
+enum { NEBW_HELLO = 1, NEBW_JOB = 2, NEBW_SUBMIT = 4, NEBW_RESULT = 5, NEBW_SHARE = 6, NEBW_MODEL = 7 };
+
+struct nebw_model { uint8_t dataset; uint8_t hash[32]; };
+
+static unsigned char *nebw_buf;     /* received bytes; stratum thread only */
+static size_t nebw_len, nebw_cap;
+static struct nebw_model nebw_new[NEBW_MAX_MODELS], nebw_cur[NEBW_MAX_MODELS];
+static int nebw_new_n, nebw_cur_n;
+static bool nebw_new_overflow;
+/* under stratum_work_lock: written by the stratum thread, read by miner threads */
+static struct { bool valid; uint64_t id; uint8_t target[32]; } nebw_jobs[NEBW_JOBS];
+static int nebw_jobs_next;
+static uint32_t nebw_pending[NEBW_PENDING];
+static int nebw_pending_n;
+static uint32_t nebw_shares_sent;
+
+static bool nebw_url(const char *url)
+{
+	return !strncasecmp(url, "stratum+neb://", 14) || !strncasecmp(url, "stratum+nebs://", 15);
+}
+
+/* new session: called under stratum_sock_lock */
+static void nebw_reset(const char *url)
+{
+	nebw_on = nebw_url(url);
+	nebw_len = 0;
+	nebw_new_n = nebw_cur_n = 0;
+	nebw_new_overflow = false;
+	pthread_mutex_lock(&stratum_work_lock);
+	memset(nebw_jobs, 0, sizeof(nebw_jobs));
+	nebw_jobs_next = 0;
+	nebw_pending_n = 0;
+	pthread_mutex_unlock(&stratum_work_lock);
+}
+
+bool nebwork_active(void)
+{
+	return nebw_on;
+}
+
+static bool nebw_have_frame(void)
+{
+	if (nebw_len < 4) return false;
+	const uint32_t len = le32dec(nebw_buf);
+	return len == 0 || len > NEBW_MAX_FRAME || nebw_len >= 4 + (size_t)len;
+}
+
+static void nebw_put_varint(unsigned char *p, size_t *o, uint64_t v)
+{
+	if (v < 0xfd) { p[(*o)++] = (unsigned char)v; return; }
+	if (v <= 0xffff) { p[(*o)++] = 0xfd; p[(*o)++] = (unsigned char)v; p[(*o)++] = (unsigned char)(v >> 8); return; }
+	p[(*o)++] = 0xfe;
+	le32enc(p + *o, (uint32_t)v);
+	*o += 4;
+}
+
+/* bounded reads of one frame's payload; *ok goes false on a short frame */
+struct nebw_rd { const unsigned char *p; size_t n, o; bool ok; };
+
+static const unsigned char *nebw_take(struct nebw_rd *r, size_t n)
+{
+	if (!r->ok || r->n - r->o < n) { r->ok = false; return NULL; }
+	r->o += n;
+	return r->p + r->o - n;
+}
+
+static uint32_t nebw_u32(struct nebw_rd *r)
+{
+	const unsigned char *p = nebw_take(r, 4);
+	return p ? le32dec(p) : 0;
+}
+
+static uint64_t nebw_varint(struct nebw_rd *r)
+{
+	const unsigned char *p = nebw_take(r, 1);
+	if (!p) return 0;
+	if (*p < 0xfd) return *p;
+	if (*p == 0xfd) { p = nebw_take(r, 2); return p ? (uint64_t)p[0] | ((uint64_t)p[1] << 8) : 0; }
+	if (*p == 0xfe) return nebw_u32(r);
+	p = nebw_take(r, 8);
+	return p ? ((uint64_t)le32dec(p + 4) << 32) | le32dec(p) : 0;
+}
+
+static void nebw_set_hex(json_t *o, const char *key, const unsigned char *p, size_t n)
+{
+	char *h = bin2hex(p, n);
+	json_object_set_new(o, key, json_string(h ? h : ""));
+	free(h);
+}
+
+static char *nebw_method_line(const char *method, json_t *params)
+{
+	json_t *v = json_object();
+	char *s;
+	json_object_set_new(v, "id", json_null());
+	json_object_set_new(v, "method", json_string(method));
+	json_object_set_new(v, "params", params);
+	s = json_dumps(v, JSON_COMPACT);
+	json_decref(v);
+	return s;
+}
+
+/* Model: dataset (1) || weights_hash (32) || packed weights -> mining.set_model */
+static char *nebw_model_line(const unsigned char *p, size_t n)
+{
+	json_t *params;
+	char *w;
+
+	if (n < 34) {
+		applog(LOG_ERR, "NEB work protocol: short Model frame (%u bytes)", (unsigned)n);
+		return NULL;
+	}
+	if (nebw_new_n < NEBW_MAX_MODELS) {
+		nebw_new[nebw_new_n].dataset = p[0];
+		memcpy(nebw_new[nebw_new_n].hash, p + 1, 32);
+		nebw_new_n++;
+	} else
+		nebw_new_overflow = true;
+	w = bin2hex(p + 33, n - 33);
+	params = json_array();
+	json_array_append_new(params, json_integer(p[0]));
+	{
+		char *h = bin2hex(p + 1, 32);
+		json_array_append_new(params, json_string(h ? h : ""));
+		free(h);
+	}
+	json_array_append_new(params, json_string(w ? w : ""));
+	free(w);
+	return nebw_method_line("mining.set_model", params);
+}
+
+/* Job -> mining.notify with the neb-pool/1 job object (spec/node.md 7.1 field order) */
+static char *nebw_job_line(struct stratum_ctx *sctx, const unsigned char *p, size_t n)
+{
+	struct nebw_rd r = { p, n, 0, true };
+	const unsigned char *parent, *target, *share_target, *cbp, *cbs, *branch, *shares_root;
+	uint64_t id, cbp_n, cbs_n, branch_n;
+	uint32_t version, time_start, time_window, bits, tx_count, height, expiry;
+	unsigned clean, xn_size;
+	json_t *j, *arr;
+	char idstr[24];
+	int i;
+
+	id = nebw_u32(&r); id |= (uint64_t)nebw_u32(&r) << 32;
+	{ const unsigned char *c = nebw_take(&r, 1); clean = c ? *c : 1; }
+	version = nebw_u32(&r);
+	parent = nebw_take(&r, 32);
+	time_start = nebw_u32(&r);
+	time_window = nebw_u32(&r);
+	bits = nebw_u32(&r);
+	target = nebw_take(&r, 32);
+	share_target = nebw_take(&r, 32);
+	cbp_n = nebw_varint(&r); cbp = cbp_n <= n ? nebw_take(&r, (size_t)cbp_n) : NULL;
+	cbs_n = nebw_varint(&r); cbs = cbs_n <= n ? nebw_take(&r, (size_t)cbs_n) : NULL;
+	{ const unsigned char *x = nebw_take(&r, 1); xn_size = x ? *x : 0; }
+	branch_n = nebw_varint(&r);
+	branch = (branch_n <= 4096) ? nebw_take(&r, (size_t)branch_n * 32) : NULL;
+	tx_count = nebw_u32(&r);
+	shares_root = nebw_take(&r, 32);
+	height = nebw_u32(&r);
+	expiry = nebw_u32(&r);
+	if (!r.ok || r.o != r.n || !cbp || !cbs || branch_n > 4096 || xn_size < 1 || xn_size > 32) {
+		applog(LOG_ERR, "NEB work protocol: malformed Job frame (%u bytes)", (unsigned)n);
+		return NULL;
+	}
+	if (xn_size > sizeof(sctx->job.neb_xnonce2)) {
+		applog(LOG_ERR, "NEB work protocol: extranonce of %u bytes not supported", xn_size);
+		return NULL;
+	}
+
+	/* the models of a job are the Model frames since the job before it; a job
+	 * with none keeps the previous job's models */
+	if (nebw_new_overflow) {
+		applog(LOG_ERR, "NEB work protocol: more than %d Model frames before a job", NEBW_MAX_MODELS);
+		nebw_new_n = 0;
+		nebw_new_overflow = false;
+		return NULL;
+	}
+	if (nebw_new_n) {
+		memcpy(nebw_cur, nebw_new, sizeof(nebw_cur));
+		nebw_cur_n = nebw_new_n;
+		nebw_new_n = 0;
+	}
+
+	j = json_object();
+	sprintf(idstr, "%llu", (unsigned long long)id);
+	json_object_set_new(j, "job_id", json_string(idstr));
+	json_object_set_new(j, "clean", json_boolean(clean != 0));
+	json_object_set_new(j, "version", json_integer(version));
+	nebw_set_hex(j, "parent", parent, 32);
+	json_object_set_new(j, "time_start", json_integer(time_start));
+	json_object_set_new(j, "time_window", json_integer(time_window));
+	json_object_set_new(j, "bits", json_integer(bits));
+	nebw_set_hex(j, "target", target, 32);
+	nebw_set_hex(j, "share_target", share_target, 32);
+	nebw_set_hex(j, "coinbase_prefix", cbp, (size_t)cbp_n);
+	nebw_set_hex(j, "coinbase_suffix", cbs, (size_t)cbs_n);
+	arr = json_array();
+	for (i = 0; i < (int)branch_n; i++) {
+		char *h = bin2hex(branch + 32 * i, 32);
+		json_array_append_new(arr, json_string(h ? h : ""));
+		free(h);
+	}
+	json_object_set_new(j, "branch", arr);
+	json_object_set_new(j, "tx_count", json_integer(tx_count));
+	nebw_set_hex(j, "shares_root", shares_root, 32);
+	json_object_set_new(j, "height", json_integer(height));
+	json_object_set_new(j, "expiry", json_integer(expiry));
+	if (nebw_cur_n == 1) {
+		json_object_set_new(j, "slot", json_integer(nebw_cur[0].dataset));
+		nebw_set_hex(j, "weights_hash", nebw_cur[0].hash, 32);
+	} else if (nebw_cur_n > 1) {
+		json_t *slots = json_array(), *hashes = json_array();
+		for (i = 0; i < nebw_cur_n; i++) {
+			char *h = bin2hex(nebw_cur[i].hash, 32);
+			json_array_append_new(slots, json_integer(nebw_cur[i].dataset));
+			json_array_append_new(hashes, json_string(h ? h : ""));
+			free(h);
+		}
+		json_object_set_new(j, "slots", slots);
+		json_object_set_new(j, "weights_hashes", hashes);
+	}
+
+	/* no subscribe here: the extranonce size comes with every job, and the
+	 * coinbase holds no pool part (xnonce1) */
+	pthread_mutex_lock(&stratum_work_lock);
+	free(sctx->xnonce1);
+	sctx->xnonce1 = NULL;
+	sctx->xnonce1_size = 0;
+	sctx->xnonce2_size = xn_size;
+	nebw_jobs[nebw_jobs_next].valid = true;
+	nebw_jobs[nebw_jobs_next].id = id;
+	memcpy(nebw_jobs[nebw_jobs_next].target, target, 32);
+	nebw_jobs_next = (nebw_jobs_next + 1) % NEBW_JOBS;
+	pthread_mutex_unlock(&stratum_work_lock);
+
+	arr = json_array();
+	json_array_append_new(arr, j);
+	return nebw_method_line("mining.notify", arr);
+}
+
+/* Result: accepted (1) || code (1) -> the JSON answer to the oldest pending Submit */
+static char *nebw_result_line(const unsigned char *p, size_t n)
+{
+	static const char *codes[] = { "accepted", "bad submission", "bad header or proof of work",
+		"block not connected", "unknown job" };
+	uint32_t id;
+	json_t *v;
+	char *s;
+
+	if (n < 2)
+		return NULL;
+	pthread_mutex_lock(&stratum_work_lock);
+	if (!nebw_pending_n) {
+		pthread_mutex_unlock(&stratum_work_lock);
+		applog(LOG_WARNING, "NEB work protocol: Result without a pending submit (code %u)", p[1]);
+		return NULL;
+	}
+	id = nebw_pending[0];
+	memmove(nebw_pending, nebw_pending + 1, --nebw_pending_n * sizeof(nebw_pending[0]));
+	pthread_mutex_unlock(&stratum_work_lock);
+
+	v = json_object();
+	json_object_set_new(v, "id", json_integer(id));
+	json_object_set_new(v, "result", json_boolean(p[0] == 1));
+	if (p[0] == 1)
+		json_object_set_new(v, "error", json_null());
+	else {
+		json_t *e = json_array();
+		json_array_append_new(e, json_integer(p[1]));
+		json_array_append_new(e, json_string(p[1] < 5 ? codes[p[1]] : "rejected"));
+		json_object_set_new(v, "error", e);
+	}
+	s = json_dumps(v, JSON_COMPACT);
+	json_decref(v);
+	return s;
+}
+
+/* append what the socket (or the TLS layer) holds now; -1 = closed or error */
+static ssize_t nebw_fill(struct stratum_ctx *sctx)
+{
+	unsigned char tmp[16384];
+	ssize_t total = 0;
+
+	for (;;) {
+		size_t got = 0;
+		pthread_mutex_lock(&stratum_sock_lock);
+		const CURLcode rc = sctx->curl ? curl_easy_recv(sctx->curl, tmp, sizeof(tmp), &got) : CURLE_RECV_ERROR;
+		pthread_mutex_unlock(&stratum_sock_lock);
+		if (rc == CURLE_AGAIN) break;
+		if (rc != CURLE_OK || !got) return -1;
+		const size_t n = got;
+		if (nebw_len + (size_t)n > nebw_cap) {
+			size_t cap = nebw_cap ? nebw_cap : 65536;
+			unsigned char *b;
+			while (cap < nebw_len + (size_t)n) cap *= 2;
+			b = (unsigned char*)realloc(nebw_buf, cap);
+			if (!b)
+				return -1;
+			nebw_buf = b;
+			nebw_cap = cap;
+		}
+		memcpy(nebw_buf + nebw_len, tmp, (size_t)n);
+		nebw_len += (size_t)n;
+		total += n;
+		if (nebw_have_frame()) break;
+	}
+	return total;
+}
+
+/* next frame as a JSON line; NULL on timeout, close or a bad stream */
+static char *nebw_recv_line(struct stratum_ctx *sctx)
+{
+	time_t start = time(NULL);
+
+	for (;;) {
+		while (nebw_len >= 4) {
+			uint32_t len = le32dec(nebw_buf);
+			unsigned char type;
+			char *line = NULL;
+
+			if (len < 1 || len > NEBW_MAX_FRAME) {
+				applog(LOG_ERR, "NEB work protocol: bad frame length %u", len);
+				return NULL;
+			}
+			if (nebw_len < 4 + (size_t)len)
+				break;
+			type = nebw_buf[4];
+			if (opt_protocol)
+				applog(LOG_DEBUG, "< frame type %u, %u bytes", type, len - 1);
+			switch (type) {
+			case NEBW_MODEL:
+				line = nebw_model_line(nebw_buf + 5, len - 1);
+				if (!line) return NULL;
+				break;
+			case NEBW_JOB:
+				line = nebw_job_line(sctx, nebw_buf + 5, len - 1);
+				if (!line) return NULL;
+				break;
+			case NEBW_RESULT:
+				line = nebw_result_line(nebw_buf + 5, len - 1);
+				break;
+			default:
+				if (type < 1 || type > 7) {
+					applog(LOG_ERR, "NEB work protocol: unknown frame type %u", type);
+					return NULL;
+				}
+				break;   /* a miner-to-node type: ignore */
+			}
+			nebw_len -= 4 + (size_t)len;
+			memmove(nebw_buf, nebw_buf + 4 + len, nebw_len);
+			if (line)
+				return line;
+		}
+		if (time(NULL) - start >= opt_timeout) {
+			applog(LOG_ERR, "stratum_recv_line timed out");
+			return NULL;
+		}
+
+		{
+			ssize_t n = nebw_fill(sctx);
+			if (n < 0) {
+				if (opt_debug) applog(LOG_ERR, "stratum_recv_line failed");
+				return NULL;
+			}
+			if (!n)
+				socket_full(sctx->sock, 1);
+		}
+	}
+}
+
+static bool nebw_send(struct stratum_ctx *sctx, unsigned char type, const unsigned char *p, size_t n)
+{
+	unsigned char *f = (unsigned char*)malloc(5 + n);
+	bool ok;
+
+	if (!f)
+		return false;
+	le32enc(f, (uint32_t)(n + 1));
+	f[4] = type;
+	memcpy(f + 5, p, n);
+	if (opt_protocol)
+		applog(LOG_DEBUG, "> frame type %u, %u bytes", type, (unsigned)n);
+	pthread_mutex_lock(&stratum_sock_lock);
+	ok = send_bytes(sctx, (const char*)f, (ssize_t)(5 + n));
+	pthread_mutex_unlock(&stratum_sock_lock);
+	free(f);
+	return ok;
+}
+
+/* Hello: version 1 || name; the pool reads the payout address from the name */
+static bool nebw_hello(struct stratum_ctx *sctx, const char *user)
+{
+	size_t nl = strlen(user), o = 0;
+	unsigned char *p = (unsigned char*)malloc(nl + 11);
+	bool ok;
+
+	if (!p)
+		return false;
+	p[o++] = 1; p[o++] = 0;
+	nebw_put_varint(p, &o, nl);
+	memcpy(p + o, user, nl);
+	o += nl;
+	ok = nebw_send(sctx, NEBW_HELLO, p, o);
+	free(p);
+	return ok;
+}
+
+/* one found nonce: a Share frame when the work is the job's reference header,
+ * and a Submit frame when the ticket also meets the block target */
+bool nebwork_submit(struct stratum_ctx *sctx, const struct work *work, uint32_t nonce,
+	uint32_t sub_id, double sharediff)
+{
+	uint64_t id = strtoull(work->job_id + 8, NULL, 10);
+	bool reference = true, solution = false, ok = true;
+	unsigned char p[64];
+	size_t o = 0;
+	int i;
+
+	for (i = 0; i < (int)work->xnonce2_len; i++)
+		if (work->xnonce2[i])
+			reference = false;
+	pthread_mutex_lock(&stratum_work_lock);
+	for (i = 0; i < NEBW_JOBS; i++)
+		if (nebw_jobs[i].valid && nebw_jobs[i].id == id) {
+			solution = sharediff >= nebhash_target_to_diff(nebw_jobs[i].target) * (1.0 - 1e-9);
+			break;
+		}
+	pthread_mutex_unlock(&stratum_work_lock);
+
+	if (reference) {
+		le32enc(p, (uint32_t)id); le32enc(p + 4, (uint32_t)(id >> 32));
+		le32enc(p + 8, nonce);
+		ok = nebw_send(sctx, NEBW_SHARE, p, 12);
+		if (ok) {
+			nebw_shares_sent++;
+			applog(LOG_INFO, "share %u sent (diff %.4g), the protocol does not answer shares",
+				nebw_shares_sent, sharediff);
+		}
+	} else if (!solution && opt_debug)
+		applog(LOG_DEBUG, "NEB work protocol: nonce %08x not on the reference header, not reportable", nonce);
+
+	if (solution && ok && work->xnonce2_len <= 32) {
+		o = 0;
+		le32enc(p, (uint32_t)id); le32enc(p + 4, (uint32_t)(id >> 32)); o = 8;
+		nebw_put_varint(p, &o, work->xnonce2_len);
+		memcpy(p + o, work->xnonce2, work->xnonce2_len); o += work->xnonce2_len;
+		le32enc(p + o, work->neb_ntime); o += 4;
+		le32enc(p + o, nonce); o += 4;
+		pthread_mutex_lock(&stratum_work_lock);
+		if (nebw_pending_n == NEBW_PENDING) {
+			pthread_mutex_unlock(&stratum_work_lock);
+			applog(LOG_ERR, "NEB work protocol: too many pending block submissions");
+			return false;
+		}
+		nebw_pending[nebw_pending_n++] = sub_id;
+		pthread_mutex_unlock(&stratum_work_lock);
+		submit_id_remember(sub_id, sharediff);
+		gettimeofday(&sctx->tv_submit, NULL);
+		applog(LOG_NOTICE, "block solution found, submitting (diff %.4g)", sharediff);
+		ok = nebw_send(sctx, NEBW_SUBMIT, p, o);
+		if (!ok) {
+			pthread_mutex_lock(&stratum_work_lock);
+			if (nebw_pending_n && nebw_pending[nebw_pending_n - 1] == sub_id)
+				nebw_pending_n--;
+			pthread_mutex_unlock(&stratum_work_lock);
+		}
+	}
+	return ok;
+}
+
+
 #if LIBCURL_VERSION_NUM >= 0x071101 && LIBCURL_VERSION_NUM < 0x072d00
 static curl_socket_t opensocket_grab_cb(void *clientp, curlsocktype purpose,
 	struct curl_sockaddr *addr)
@@ -1176,6 +1691,13 @@ bool stratum_connect(struct stratum_ctx *sctx, const char *url)
 		sctx->sockbuf_size = RBUFSIZE;
 	}
 	sctx->sockbuf[0] = '\0';
+	nebw_reset(url);
+	if (nebw_on && opt_algo != ALGO_NEBHASH) {
+		applog(LOG_ERR, "NEB work protocol requires -a nebhash");
+		nebw_on = false;
+		pthread_mutex_unlock(&stratum_sock_lock);
+		return false;
+	}
 	pthread_mutex_unlock(&stratum_sock_lock);
 
 	if (url != sctx->url) {
@@ -1190,7 +1712,8 @@ bool stratum_connect(struct stratum_ctx *sctx, const char *url)
 		const char *sep = strstr(url, "://");
 		bool is_tls = !strncasecmp(url, "https://", 8) ||
 		              !strncasecmp(url, "stratum+ssl://", 14) ||
-		              !strncasecmp(url, "stratum+tcps://", 15);
+		              !strncasecmp(url, "stratum+tcps://", 15) ||
+		              !strncasecmp(url, "stratum+nebs://", 15);
 		sprintf(sctx->curl_url, "%s%s", is_tls ? "https" : "http",
 		        sep ? sep : "://");
 	}
@@ -1283,6 +1806,7 @@ void stratum_disconnect(struct stratum_ctx *sctx)
 		sctx->curl = NULL;
 		if (sctx->sockbuf)
 			sctx->sockbuf[0] = '\0';
+		nebw_len = 0;
 		// free(sctx->sockbuf);
 		// sctx->sockbuf = NULL;
 	}
@@ -1603,6 +2127,22 @@ bool stratum_subscribe(struct stratum_ctx *sctx)
 	if (sctx->rpc2 || opt_algo == ALGO_PROGPOWZ) return true;
 	/* Pearl pools have no subscribe step (it answers error 20); authorize opens the session */
 	if (opt_algo == ALGO_PEARLHASH) return true;
+	/* NEB work protocol: no subscribe; the server sends models and a job on
+	 * connect, and every job carries its extranonce size */
+	if (nebw_on) {
+		if (!nebhash_dataset_loaded()) {
+			applog(LOG_ERR, "Nebhash: load neb-datasets.bin first (--neb-dataset)");
+			return false;
+		}
+		pthread_mutex_lock(&stratum_work_lock);
+		sctx->neb_has_pool_target = false;
+		free(sctx->xnonce1);
+		sctx->xnonce1 = NULL;
+		sctx->xnonce1_size = 0;
+		sctx->xnonce2_size = 0;
+		pthread_mutex_unlock(&stratum_work_lock);
+		return true;
+	}
 	if (opt_algo == ALGO_NEBHASH) {
 		pthread_mutex_lock(&stratum_work_lock);
 		sctx->neb_has_pool_target = false;
@@ -1751,6 +2291,8 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
 
 	if (sctx->rpc2)
 		return rpc2_stratum_authorize(sctx, user, pass);
+
+	if (nebw_on) return nebw_hello(sctx, user);
 
 	if (opt_algo == ALGO_PROGPOWZ) {
 		const char *worker = strchr(user, '.');
@@ -2542,7 +3084,9 @@ static bool nebhash_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	 * rebuilt an already-mined header whenever a pool re-sent the same job
 	 * (meshpool does, with clean=true), so the scan re-found the shares it had
 	 * submitted ~20 s earlier: duplicates. */
-	if (!job->xnonce2)
+	/* NEB work protocol: a share is reportable only on the job's reference
+	 * header (zero extranonce, time_start), and every job has a new one */
+	if (!job->xnonce2 || nebw_on)
 		memset(job->neb_xnonce2, 0, sizeof(job->neb_xnonce2));
 	job->xnonce2 = job->neb_xnonce2;
 	job->height = height;

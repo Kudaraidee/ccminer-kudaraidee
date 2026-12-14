@@ -7,6 +7,8 @@
 - `cuda_hoohashv110.cu` - device kernels, launchers and the init self-test.
 - `hoohash_device.cuh` - matrix generation, the transforms and the branch predicate;
   BLAKE3 comes from the shared `cuda/blake3_device.cuh`.
+- `hoohash_fx.cuh` - the transform in fixed point with an error bound (mining kernel);
+  its constant tables come from `gen_fx_consts.py` (exact decimal arithmetic).
 
 ## Consensus-critical strict floating point
 
@@ -30,10 +32,29 @@ block's published digest on the GPU and on the CPU path. Per
 compiled per `sm_*`. `ref/hoohash.c` is `#include`d by `hoohash.cu`, which the build
 systems do not track: touch `hoohash.cu` after editing anything under `ref/`.
 
-The mining kernel lets each lane walk its own position in the 64x64 scan and evaluates
-the expensive transform for all waiting lanes together (`HOO_WAIT_K`, tuned per arch);
-results are bit-identical to the reference. On sm_6x it also carries `__launch_bounds__`
-(fewer registers, more resident warps); sm_75 and newer are compiled without bounds.
+## Mining path: integer scan + exact fallback
+
+Each nonce is hashed by `hoohash_q22_hash` first:
+
+- a row sum is a `uint32` with 22 fraction bits. Its 2^32 wrap is exactly the reference's
+  `mod 1024`, so the branch test `sw <= 0.02` becomes `P <= 85899345` and the row byte is
+  `P >> 22`;
+- a cheap step adds `round(matdiv * 2^22) * v` from a 16 KB table in shared memory;
+- an expensive step adds the transform from `hoohash_fx.cuh`: Payne-Hanek range
+  reduction of the exact double argument (a 96-bit window of 4/pi per exponent), Taylor
+  polynomials in Q31 for sin/cos/exp, `rsqrtf` for the 1/sqrt branch;
+- every term adds its worst-case error to a per-row bound. The sin/cos/exp budgets were
+  measured against libdevice double over **every** reduced input, not sampled.
+
+A nonce with any branch decision or row-end rounding inside its bound (~1.5 %) is hashed
+again by `hoohash_gpu_hash`, the exact double scan, so every digest is the reference's.
+The init self-test checks the published vector through both kernels and compares them
+over 4133 nonces of one job, which must include re-hashed nonces.
+
+`--benchmark -a hoohash`, release 2026.12 -> this version: RTX 3060 1296 -> ~8200 kH/s,
+GTX 1080 Ti 2643 -> ~8600 kH/s. `-a hoosat --benchmark` reads about the same (~8.3 / ~8.6
+MH/s): after a find, the next call checks the rest of the launch instead of hashing it
+again, and only whole launches count toward the rate.
 
 ## Hoosat Network (`-a hoosat`, alias `htn`)
 
