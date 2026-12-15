@@ -17,6 +17,7 @@
 #include "../kawpow/ethash/keccak.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 void pp_dag_epochs(const pp_params& p, int epoch,
@@ -61,11 +62,10 @@ ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, 
     uint32_t* const l1_cache =
         reinterpret_cast<uint32_t*>(alloc_data + context_alloc_size + light_cache_size);
 
-    // Epoch seed: EmberPow starts the chain at keccak256("Nember") instead of
-    // keccak256(zero_32); KawPow/RVN and all others use the standard chain.
+    // Only variants with a custom seed (EmberPow) override the standard chain.
     hash256 epoch_seed;
-    if (p->epoch_seed_init) {
-        size_t seed_len = strlen((const char *)p->epoch_seed_init);
+    if (p && p->epoch_seed_init) {
+        const size_t seed_len = std::strlen(reinterpret_cast<const char*>(p->epoch_seed_init));
         epoch_seed = ethash_keccak256(p->epoch_seed_init, seed_len);  // EmberPow epoch-0 seed
         for (int i = 1; i <= seed_epoch; ++i)                   // iterate remaining epochs
             epoch_seed = ethash_keccak256_32(epoch_seed.bytes);
@@ -88,9 +88,6 @@ ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, 
     auto* full_dataset_2048 = reinterpret_cast<hash2048*>(l1_cache);
     for (uint32_t i = 0; i < l1_size / sizeof(hash2048); ++i)
         full_dataset_2048[i] = lookup(*context, i);
-
-    // Seed the light cache with the (possibly custom) epoch seed.
-    ethash::build_light_cache(light_cache, light_cache_num_items, epoch_seed);
 
     return context;
 }
