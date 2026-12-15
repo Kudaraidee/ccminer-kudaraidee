@@ -34,13 +34,22 @@ int emberpow_core_ensure(void* h, int height, int* regenerated);
 // check). Returns 1 on pass. Requires a prior successful ensure().
 int emberpow_core_selftest(void* h, int height);
 
-// Launch the search kernel over `throughput` nonces starting at start_nonce for
-// the period of `height`. Returns 1 if a candidate meets the target AND passes
-// host re-verification, filling *nonce_out, mix_out[32] and final_out[32] (the
-// final hash, MSB-first, for share-diff display); else 0.
+// Match the miner's submission slots. Each solution has its own full nonce
+// and mix: a low 32-bit nonce alone is insufficient for mining.submit.
+enum { EMBERPOW_MAX_SHARES = 7 };
+struct emberpow_share {
+    uint64_t nonce;
+    unsigned char mix[32];
+    unsigned char final_hash[32];
+};
+struct work;
+void emberpow_select_share(int thr_id, struct work* work, int slot);
+
+// Returns the number of CPU-verified shares, -1 on CUDA failure or -2 if
+// every candidate failed verification.
 int emberpow_core_search(void* h, const unsigned char* header32, uint64_t start_nonce,
     const unsigned char* target32, int height, uint32_t throughput, int duty,
-    uint64_t* nonce_out, unsigned char* mix_out, unsigned char* final_out);
+    struct emberpow_share* shares);
 
 #ifdef __cplusplus
 }

@@ -11,6 +11,7 @@
 
 #include <ccminer-config.h>
 #include "algos/emberpow/emberpow_thermal.h"
+#include "algos/emberpow/emberpow_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2899,7 +2900,7 @@ static void *miner_thread(void *userdata)
 			memcpy(&work, &g_work, sizeof(struct work));
 		}
 
-		else if ((opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ) &&
+		else if ((opt_algo == ALGO_XHASH || opt_algo == ALGO_PROGPOWZ || opt_algo == ALGO_EMBERPOW) &&
 		         (strcmp(work.job_id, g_work.job_id) || !work.is_kawpow ||
 		          work.height != g_work.height ||
 		          memcmp(work.kawpow_header, g_work.kawpow_header, 32) ||
@@ -3038,7 +3039,7 @@ static void *miner_thread(void *userdata)
 		else nodata_check_oft = 0;
 		bool job_ready = work.data[nodata_check_oft] != 0;
 		if (opt_algo == ALGO_XHASH) job_ready = true;
-		if (opt_algo == ALGO_PROGPOWZ) job_ready = work.is_kawpow;
+		if (opt_algo == ALGO_PROGPOWZ || opt_algo == ALGO_EMBERPOW) job_ready = work.is_kawpow;
 		if (opt_algo == ALGO_HOOSAT) job_ready = work.job_id[0] != '\0';
 		if (have_stratum && !job_ready && !opt_benchmark) {
 			sleep(1);
@@ -3918,7 +3919,9 @@ static void *miner_thread(void *userdata)
 					// 0 and UINT32_MAX are both "no nonce here" in the tree's
 					// conventions, and 0 is ALSO a legal nonce -- skipping it is
 					// the pre-existing behaviour, not a new loss.
-					if (!work.nonces[sn] || work.nonces[sn] == UINT32_MAX)
+					if (opt_algo == ALGO_EMBERPOW)
+						emberpow_select_share(thr_id, &work, sn);
+					else if (!work.nonces[sn] || work.nonces[sn] == UINT32_MAX)
 						continue;
 					work.submit_nonce_id = (uint8_t)sn;
 					nonceptr[0] = work.nonces[sn];
@@ -4261,7 +4264,7 @@ wait_stratum_url:
 		      (stratum.job.height != g_work.height ||
 		       memcmp(stratum.job.kawpow_seed, g_work.kawpow_seed, 32) ||
 		       memcmp(stratum.job.kawpow_target, g_work.kawpow_target, 32))) ||
-	     (opt_algo == ALGO_XHASH &&
+	     ((opt_algo == ALGO_XHASH || opt_algo == ALGO_EMBERPOW) &&
 	      (stratum.job.height != g_work.height ||
 	       memcmp(stratum.job.kawpow_header, g_work.kawpow_header, 32) ||
 	       memcmp(stratum.job.kawpow_seed, g_work.kawpow_seed, 32) ||

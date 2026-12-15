@@ -170,7 +170,7 @@ extern "C" void* emberpow_core_create(int sm_arch, int thr_id)
 {
     core_state* s = new core_state(sm_arch, thr_id);
     if (cudaMalloc(&s->d_header, 32) != cudaSuccess) { delete s; return nullptr; }
-    if (cudaMalloc(&s->d_result, sizeof(ppmulti_result)) != cudaSuccess) { delete s; return nullptr; }
+    if (cudaMalloc(&s->d_result, EMBERPOW_MAX_SHARES * sizeof(ppmulti_result)) != cudaSuccess) { delete s; return nullptr; }
     return s;
 }
 
@@ -227,10 +227,18 @@ extern "C" int emberpow_core_selftest(void* h, int height)
         return 0;
 
     // The blocking copy follows the kernel on the same default stream.
-    ppmulti_result r;
-    if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
+    ppmulti_result results[EMBERPOW_MAX_SHARES];
+    if (cuMemcpyDtoH(results, dres, sizeof(results)) != CUDA_SUCCESS)
         return 0;
-    if (!r.found) return 0;
+    // With the maximum target all 32 threads must hit. Exercise overflow
+    // handling and ensure each retained slot represents a different nonce.
+    const auto& r = results[0];
+    if (r.found != 32) return 0;
+    uint32_t seen = 0;
+    for (const auto& hit : results) {
+        if (hit.nonce_lo >= 32 || (seen & (1u << hit.nonce_lo))) return 0;
+        seen |= 1u << hit.nonce_lo;
+    }
 
     // Verify whichever lane's nonce the kernel reported against the host.
     const uint64_t nonce = start + r.nonce_lo;
@@ -249,7 +257,7 @@ extern "C" int emberpow_core_selftest(void* h, int height)
 
 extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint64_t start_nonce,
     const unsigned char* target32, int height, uint32_t throughput, int duty,
-    uint64_t* nonce_out, unsigned char* mix_out, unsigned char* final_out)
+    emberpow_share* shares)
 {
     core_state* s = static_cast<core_state*>(h);
     const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
@@ -284,19 +292,25 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     s->next_launch = emberpow::next_launch(begin, emberpow::clock::now(), duty);
     if (!r.found) return 0;
 
-    const uint64_t nonce = start_nonce + r.nonce_lo;
-    ethash::hash256 hh = header_from_bytes(header32);
-    ethash::result hr = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, hh, nonce);
+    // The common empty or single-hit launch needs only one result transfer.
+    ppmulti_result extra[EMBERPOW_MAX_SHARES - 1];
+    const unsigned count = r.found > EMBERPOW_MAX_SHARES ? EMBERPOW_MAX_SHARES : r.found;
+    if (count > 1 && cuMemcpyDtoH(extra, dres + sizeof(r), (count - 1) * sizeof(r)) != CUDA_SUCCESS)
+        return -1;
+    const auto header = header_from_bytes(header32);
     ethash::hash256 boundary;
     memcpy(boundary.bytes, target32, 32);
-    // Authoritative full 256-bit target check on the freshly-recomputed hash
-    // (the GPU's own final/mix are only trusted by the self-test). Using
-    // is_less_or_equal here avoids recomputing the whole mix.
-    if (!ethash::is_less_or_equal(hr.final_hash, boundary))
-        return -2;  // GPU flagged but host rejected (local reject, never submitted)
-
-    *nonce_out = nonce;
-    memcpy(mix_out, hr.mix_hash.bytes, 32);
-    memcpy(final_out, hr.final_hash.bytes, 32);
-    return 1;
+    int valid = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t gid = i ? extra[i - 1].nonce_lo : r.nonce_lo;
+        if (gid >= throughput) continue;
+        const uint64_t nonce = start_nonce + gid;
+        const auto hr = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, header, nonce);
+        if (!ethash::is_less_or_equal(hr.final_hash, boundary)) continue;
+        auto& share = shares[valid++];
+        share.nonce = nonce;
+        memcpy(share.mix, hr.mix_hash.bytes, 32);
+        memcpy(share.final_hash, hr.final_hash.bytes, 32);
+    }
+    return valid ? valid : -2;
 }

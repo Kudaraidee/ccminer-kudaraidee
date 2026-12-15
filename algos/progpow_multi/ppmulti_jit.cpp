@@ -20,6 +20,7 @@
 // kernel entry, the keccak seal, and mix_rng_state's register count.
 
 #include "ppmulti_jit.h"
+#include "../emberpow/emberpow_core.h"
 #include "../kawpow/progpow_gen_shared.h"
 
 #include <chrono>
@@ -303,7 +304,17 @@ std::string gen_device_entry(const pp_params& p)
     s << "    keccak_f800(state);\n\n";
     s << "    const uint64_t res = ((uint64_t)cuda_swab32(state[0]) << 32) | cuda_swab32(state[1]);\n";
     s << "    if (res > target) return;\n\n";
-    s << "    if (atomicExch(&result->found, 1u) == 0u) {\n";
+    if (ember)
+    {
+        // Only the first hit needs GPU mix/final output (differential test).
+        // The CPU reconstructs and verifies every share from its nonce.
+        s << "    const uint32_t slot = atomicAdd(&result->found, 1u);\n"
+          << "    if (slot >= " << EMBERPOW_MAX_SHARES << "u) return;\n"
+          << "    if (slot) { result[slot].nonce_lo = gid; return; }\n"
+          << "    {\n";
+    }
+    else
+        s << "    if (atomicExch(&result->found, 1u) == 0u) {\n";
     s << "        result->nonce_lo = gid;\n";
     s << "        #pragma unroll\n";
     s << "        for (int i = 0; i < 8; ++i) { result->mix[i] = digest[i]; result->final[i] = state[i]; }\n";

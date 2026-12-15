@@ -35,8 +35,10 @@ static uint32_t s_last_batch[MAX_GPUS] = {};
 static double   s_build_seconds[MAX_GPUS] = { 0 };
 static bool     s_selftested[MAX_GPUS] = { 0 };
 static uint64_t s_cursor[MAX_GPUS] = { 0 };
-static uint32_t s_sig[MAX_GPUS]    = { 0 };
-static bool     s_sig_set[MAX_GPUS] = { 0 };
+static_assert(MAX_NONCES >= EMBERPOW_MAX_SHARES, "Not enough submit slots");
+static emberpow_share s_shares[MAX_GPUS][EMBERPOW_MAX_SHARES];
+static unsigned char s_header[MAX_GPUS][32];
+static bool     s_header_set[MAX_GPUS] = { 0 };
 
 extern "C" int emberpow_dag_control(int thr_id, uint32_t done, uint32_t total, double seconds)
 {
@@ -62,6 +64,14 @@ extern "C" void emberpow_log_jit(int thr_id, uint64_t period, const char* status
 		gpulog(LOG_INFO, thr_id, "EmberPow JIT period %llu: cache %s, NVRTC %.1f ms, lookup %.1f ms, hits %llu misses %llu",
 			(unsigned long long)period, status, compile_ms, lookup_ms,
 			(unsigned long long)hits, (unsigned long long)misses);
+}
+
+// Called on the scan thread before submit_work copies the job into its queue.
+extern "C" void emberpow_select_share(int thr_id, struct work* work, int slot)
+{
+	const auto& share = s_shares[thr_id][slot];
+	work->kawpow_nonce = share.nonce;
+	memcpy(work->kawpow_mix, share.mix, 32);
 }
 
 extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long* hashes_done)
@@ -133,6 +143,8 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 		if (!emberpow_duty(thr_id)) { *hashes_done = 0; return 0; }
 	}
 
+	// A long DAG build may have outlasted the job that started it.
+	if (work_restart[thr_id].restart) { *hashes_done = 0; return 0; }
 	if (!s_selftested[thr_id]) {
 		if (emberpow_core_selftest(s_core[thr_id], (int)work->height))
 			s_selftested[thr_id] = true;
@@ -145,7 +157,10 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 
 	const int duty = emberpow_duty(thr_id);
 	if (!duty) { *hashes_done = 0; return 0; }
-	throughput = emberpow::batch_size(throughput, duty, 256);
+	// Bound time to the next result and temperature sample. Keep explicit
+	// lower intensities, and use shorter bursts when thermally constrained.
+	const uint32_t cap = duty < 100 ? (1u << 17) : (1u << 19);
+	throughput = emberpow::batch_size(throughput < cap ? throughput : cap, duty, 256);
 	if (api_thr_id != -1) api_set_throughput(thr_id, throughput);
 	if (throughput != s_last_batch[thr_id]) {
 		s_last_batch[thr_id] = throughput;
@@ -154,23 +169,20 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 				throughput2intensity(throughput), throughput, duty);
 	}
 
-	// Job signature: reset the nonce cursor on a genuinely new job (see sha256dv).
-	uint32_t sig = 2166136261u;
-	for (int i = 0; i < 32; i++) { sig ^= work->kawpow_header[i]; sig *= 16777619u; }
-	for (int i = 0; i < 32; i++) { sig ^= work->kawpow_target[i]; sig *= 16777619u; }
-	sig ^= work->height; sig *= 16777619u;
-	if (!s_sig_set[thr_id] || sig != s_sig[thr_id]) {
-		s_sig[thr_id] = sig; s_sig_set[thr_id] = true;
-		s_cursor[thr_id] = (uint64_t)thr_id << 44;  // disjoint 48-bit sub-ranges
+	// A new numeric target or job ID does not change the hash of a nonce.
+	// Keep scanning fresh nonces when the pool retargets the same header.
+	if (!s_header_set[thr_id] || memcmp(s_header[thr_id], work->kawpow_header, 32)) {
+		memcpy(s_header[thr_id], work->kawpow_header, 32);
+		s_header_set[thr_id] = true;
+		s_cursor[thr_id] = (uint64_t)thr_id << 44;
 	}
 
 	const uint64_t lo = s_cursor[thr_id] & 0xffffffffffffULL;
 	const uint64_t start_nonce = ((uint64_t)work->kawpow_prefix << 48) | lo;
 
-	uint64_t found_nonce = 0;
-	unsigned char mix[32], final[32];
+	auto* shares = s_shares[thr_id];
 	int rc = emberpow_core_search(s_core[thr_id], work->kawpow_header, start_nonce,
-		work->kawpow_target, (int)work->height, throughput, duty, &found_nonce, mix, final);
+		work->kawpow_target, (int)work->height, throughput, duty, shares);
 
 	if (rc == -1) {
 		*hashes_done = 0;
@@ -180,16 +192,17 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	*hashes_done = throughput;
 	s_cursor[thr_id] += throughput;
 
-	if (rc == 1) {
-		work->kawpow_nonce = found_nonce;
-		memcpy(work->kawpow_mix, mix, 32);
-		work->nonces[0] = (uint32_t)found_nonce;  // low word for hashlog dedup
-		work->valid_nonces = 1;
-		// Share diff for --show-diff: final hash (MSB-first) -> LE words (word 7 = MSW).
-		uint32_t hash_le[8];
-		for (int i = 0; i < 8; i++) hash_le[7 - i] = be32dec(final + 4 * i);
-		bn_set_target_ratio(work, hash_le, 0);
-		return 1;
+	if (rc > 0) {
+		work->valid_nonces = (uint8_t)rc;
+		for (int slot = 0; slot < rc; ++slot) {
+			work->nonces[slot] = (uint32_t)shares[slot].nonce;
+			uint32_t hash_le[8];
+			for (int i = 0; i < 8; ++i)
+				hash_le[7 - i] = be32dec(shares[slot].final_hash + 4 * i);
+			bn_set_target_ratio(work, hash_le, slot);
+		}
+		emberpow_select_share(thr_id, work, 0);
+		return rc;
 	} else if (rc == -2) {
 		gpu_increment_reject(thr_id);
 		if (!opt_quiet)
@@ -205,7 +218,7 @@ extern "C" void free_emberpow(int thr_id)
 	if (s_core[thr_id]) { emberpow_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
 	s_build_seconds[thr_id] = 0;
 	s_last_batch[thr_id] = 0;
-	s_sig_set[thr_id] = false;
+	s_header_set[thr_id] = false;
 	s_selftested[thr_id] = false;
 	s_init[thr_id] = false;
 }
