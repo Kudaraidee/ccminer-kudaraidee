@@ -31,7 +31,7 @@
 static void*    s_core[MAX_GPUS]   = { 0 };
 static bool     s_init[MAX_GPUS]   = { 0 };
 static emberpow::clock::time_point s_progress_log[MAX_GPUS];
-static uint32_t s_last_batch[MAX_GPUS] = {};
+static emberpow::intensity_log s_intensity_log[MAX_GPUS];
 static double   s_build_seconds[MAX_GPUS] = { 0 };
 static bool     s_selftested[MAX_GPUS] = { 0 };
 static uint64_t s_cursor[MAX_GPUS] = { 0 };
@@ -162,12 +162,9 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	const uint32_t cap = duty < 100 ? (1u << 17) : (1u << 19);
 	throughput = emberpow::batch_size(throughput < cap ? throughput : cap, duty, 256);
 	if (api_thr_id != -1) api_set_throughput(thr_id, throughput);
-	if (throughput != s_last_batch[thr_id]) {
-		s_last_batch[thr_id] = throughput;
-		if (!opt_quiet)
-			gpulog(LOG_INFO, thr_id, "EmberPow intensity %.2f, %u threads, target duty %d%%",
-				throughput2intensity(throughput), throughput, duty);
-	}
+	if (!opt_quiet && s_intensity_log[thr_id].due(throughput, emberpow::clock::now()))
+		gpulog(LOG_INFO, thr_id, "EmberPow intensity %.2f, %u threads, target duty %d%%",
+			throughput2intensity(throughput), throughput, duty);
 
 	// A new numeric target or job ID does not change the hash of a nonce.
 	// Keep scanning fresh nonces when the pool retargets the same header.
@@ -217,7 +214,7 @@ extern "C" void free_emberpow(int thr_id)
 	if (!s_init[thr_id]) return;
 	if (s_core[thr_id]) { emberpow_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
 	s_build_seconds[thr_id] = 0;
-	s_last_batch[thr_id] = 0;
+	s_intensity_log[thr_id] = {};
 	s_header_set[thr_id] = false;
 	s_selftested[thr_id] = false;
 	s_init[thr_id] = false;

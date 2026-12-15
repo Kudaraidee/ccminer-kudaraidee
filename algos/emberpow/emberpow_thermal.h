@@ -15,6 +15,17 @@ struct thermal_control {
     bool rapid_trip = false;
     clock::time_point ramp_start{};
     clock::time_point next_log{};
+    clock::time_point last_update{};
+    clock::time_point cooler_since{};
+    bool cooler = false;
+    int ceiling = 100;
+    double duty = 0;
+
+    static int thermal_limit(double margin)
+    {
+        return margin > 5 ? 100 : margin > 4 ? 80 : margin > 3 ? 65 :
+               margin > 2 ? 50 : margin > 1 ? 35 : 20;
+    }
 
     int update(float temp, double limit, double resume, clock::time_point now)
     {
@@ -36,18 +47,53 @@ struct thermal_control {
             started = false;
             return 0;
         }
-        // Avoid an immediate full-power burst at startup or after cooling.
+        // Apply every hotter band immediately. Release it only after three
+        // seconds in a cooler band with an extra degree of headroom.
+        const double margin = limit - temp;
+        const int target = thermal_limit(margin);
         if (!started) {
             started = true;
-            ramp_start = now;
+            ramp_start = last_update = now;
+            ceiling = target;
+            duty = rapid_trip ? 10 : 20;
+            cooler = false;
         }
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - ramp_start).count();
-        const int ramp = rapid_trip && seconds < 45 ? 10 + 10 * int(seconds / 5) :
-                         seconds >= 8 ? 100 : 20 + 20 * int(seconds / 2);
-        const double margin = limit - temp;
-        const int target = margin > 5 ? 100 : margin > 4 ? 80 : margin > 3 ? 65 :
-                           margin > 2 ? 50 : margin > 1 ? 35 : 20;
-        return target < ramp ? target : ramp;
+        if (target <= ceiling) {
+            ceiling = target;
+            cooler = false;
+        } else if (thermal_limit(margin - 1) <= ceiling) {
+            cooler = false;
+        } else if (!cooler) {
+            cooler = true;
+            cooler_since = now;
+        } else if (now - cooler_since >= std::chrono::seconds(3)) {
+            ceiling = thermal_limit(margin - 1);
+            cooler = false;
+        }
+
+        // Rate is per second, independent of launch size or polling frequency.
+        // A long JIT or a gap between jobs must not bank a large duty increase.
+        const double elapsed = std::chrono::duration<double>(now - last_update).count();
+        last_update = now;
+        const double rate = rapid_trip ? 2.0 : (ceiling < 100 ? 5.0 : 10.0);
+        duty += rate * (elapsed < 1.0 ? elapsed : 1.0);
+        if (duty > ceiling) duty = ceiling;
+        return static_cast<int>(duty);
+    }
+};
+
+// Track the last value actually printed so a change during the quiet window
+// is reported at the next opportunity if it persists.
+struct intensity_log {
+    uint32_t last_batch = 0;
+    clock::time_point next{};
+
+    bool due(uint32_t batch, clock::time_point now)
+    {
+        if (last_batch == batch || now < next) return false;
+        last_batch = batch;
+        next = now + std::chrono::seconds(5);
+        return true;
     }
 };
 
