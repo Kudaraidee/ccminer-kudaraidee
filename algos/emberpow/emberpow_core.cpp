@@ -55,13 +55,18 @@ static uint64_t target_top64(const unsigned char* t)
 }
 
 // Cached host epoch context (light path) for reverify + self-test.
+// EmberPow uses a fixed DAG epoch (192) and the Nember seed chain, so the
+// host context must match the GPU DAG: same seed_epoch (real epoch) but
+// light/full epochs pinned at dag_fixed_epoch, plus the custom seed chain.
 const ethash::epoch_context& host_ctx_for(core_state* s, int height)
 {
     const int epoch = ethash::get_epoch_number(height);
     if (!s->host_ctx || s->host_epoch != epoch) {
         if (s->host_ctx)
             ethash_destroy_epoch_context(const_cast<ethash_epoch_context*>(s->host_ctx));
-        s->host_ctx = ethash::create_epoch_context(epoch).release();
+        int seed_epoch = epoch, light_epoch = epoch, full_epoch = epoch;
+        pp_dag_epochs(kPpEmberpow, epoch, &seed_epoch, &light_epoch, &full_epoch);
+        s->host_ctx = pp_create_epoch_context(seed_epoch, light_epoch, full_epoch, false, &kPpEmberpow);
         s->host_epoch = epoch;
     }
     return *s->host_ctx;

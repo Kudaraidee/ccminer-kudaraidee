@@ -65,7 +65,8 @@ ethash::epoch_context* pp_create_epoch_context(int seed_epoch, int light_epoch, 
     // keccak256(zero_32); KawPow/RVN and all others use the standard chain.
     hash256 epoch_seed;
     if (p->epoch_seed_init) {
-        epoch_seed = ethash_keccak256_32(p->epoch_seed_init);   // EmberPow epoch-0 seed
+        size_t seed_len = strlen((const char *)p->epoch_seed_init);
+        epoch_seed = ethash_keccak256(p->epoch_seed_init, seed_len);  // EmberPow epoch-0 seed
         for (int i = 1; i <= seed_epoch; ++i)                   // iterate remaining epochs
             epoch_seed = ethash_keccak256_32(epoch_seed.bytes);
     } else {
