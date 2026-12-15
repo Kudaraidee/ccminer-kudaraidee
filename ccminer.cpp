@@ -10,6 +10,7 @@
  */
 
 #include <ccminer-config.h>
+#include "algos/emberpow/emberpow_thermal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -480,6 +481,7 @@ Options:\n\
       --api-control-park-timeout=N  Milliseconds to wait for threads to idle (default: 30000)\n\
       --neb-dataset=PATH nebhash dataset file (default: neb-datasets.bin)\n\
       --max-temp=N      Pause at GPU temperature N (EmberPow default 80 C, 0 disables)\n\
+                        EmberPow reduces load starting 5 C below this limit\n\
       --resume-temp=N   Resume after cooling (EmberPow default 10 C below limit)\n\
       --max-rate=N[KMG] Only mine if net hashrate is less than specified value\n\
       --max-diff=N      Only mine if net difficulty is less than specified value\n\
@@ -2577,36 +2579,37 @@ void restart_threads(void)
 }
 
 // Called on the owning miner thread, including between EmberPow DAG chunks.
-extern "C" int emberpow_cooling(int thr_id)
+extern "C" int emberpow_duty(int thr_id)
 {
-	static bool cooling[MAX_GPUS] = {};
-	static bool warned[MAX_GPUS] = {};
+	static emberpow::thermal_control controls[MAX_GPUS];
+	auto& control = controls[thr_id];
 	const double limit = max_temp_configured ? opt_max_temp : 80.0;
-	if (limit <= 0) return 0;
 	const double resume = opt_resume_temp > 0 && opt_resume_temp < limit ?
 		opt_resume_temp : (limit > 10 ? limit - 10 : limit * 0.9);
 	float temp = 0;
 #ifdef USE_WRAPNVML
 	temp = gpu_temp(&thr_info[thr_id].gpu);
 #endif
-	if (!(temp > 0)) {
-		if (!warned[thr_id])
-			gpulog(LOG_WARNING, thr_id, "EmberPow: temperature unavailable, paused until sensor recovers (--max-temp=0 disables protection)");
-		warned[thr_id] = true;
-		return 1;
-	}
-	if (warned[thr_id]) {
-		warned[thr_id] = false;
+	const auto now = emberpow::clock::now();
+	const bool was_missing = control.missing, was_cooling = control.cooling;
+	const int duty = control.update(temp, limit, resume, now);
+	if (control.missing && !was_missing)
+		gpulog(LOG_WARNING, thr_id, "EmberPow: temperature unavailable, %s",
+			limit > 0 ? "paused until sensor recovers" : "protection disabled");
+	if (!control.missing && was_missing)
 		gpulog(LOG_INFO, thr_id, "EmberPow: temperature sensor restored (%.0f C)", temp);
-	}
-	if (!cooling[thr_id] && temp >= limit) {
-		cooling[thr_id] = true;
+	if (control.cooling && !was_cooling)
 		gpulog(LOG_WARNING, thr_id, "EmberPow: %.0f C, pausing GPU until %.1f C", temp, resume);
-	} else if (cooling[thr_id] && temp <= resume) {
-		cooling[thr_id] = false;
-		gpulog(LOG_INFO, thr_id, "EmberPow: %.0f C, resuming GPU", temp);
+	if (!control.cooling && was_cooling)
+		gpulog(LOG_INFO, thr_id, "EmberPow: %.0f C, resuming GPU gradually", temp);
+	if (!opt_quiet && now >= control.next_log) {
+		control.next_log = now + std::chrono::seconds(5);
+		if (control.missing)
+			gpulog(LOG_INFO, thr_id, "EmberPow: temperature unavailable, target duty %d%%", duty);
+		else
+			gpulog(LOG_INFO, thr_id, "EmberPow: %.0f C, target duty %d%%", temp, duty);
 	}
-	return cooling[thr_id];
+	return duty;
 }
 
 static bool wanna_mine(int thr_id)
@@ -3050,7 +3053,7 @@ static void *miner_thread(void *userdata)
 		}
 
 		// Keep this GPU's DAG and nonce cursor while cooling. Other GPUs continue.
-		if (opt_algo == ALGO_EMBERPOW && emberpow_cooling(thr_id)) {
+		if (opt_algo == ALGO_EMBERPOW && !emberpow_duty(thr_id)) {
 			pthread_mutex_lock(&stats_lock);
 			thr_hashrates[thr_id] = 0;
 			pthread_mutex_unlock(&stats_lock);

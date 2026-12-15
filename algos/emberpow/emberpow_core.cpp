@@ -7,6 +7,8 @@
 // here (bool-macro world).
 
 #include "emberpow_core.h"
+#include "emberpow_thermal.h"
+#include <thread>
 
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -134,6 +136,7 @@ struct core_state
 {
     core_state(int sm, int id) : thr_id(id), jit(sm, id) {}
     const int thr_id;
+    emberpow::clock::time_point next_launch{};
     ppmulti_dag dag;
     emberpow_jit jit;
     uint32_t* d_header = nullptr;
@@ -179,6 +182,9 @@ extern "C" void emberpow_core_destroy(void* h)
 extern "C" int emberpow_core_ensure(void* h, int height, int* regenerated)
 {
     core_state* s = static_cast<core_state*>(h);
+    // Defer the idle interval until after any winning share has been returned.
+    if (s->next_launch > emberpow::clock::now())
+        std::this_thread::sleep_until(s->next_launch);
     bool re = false;
     // EmberPow uses a fixed DAG at epoch 192; pp_dag_epochs handles this via
     // dag_fixed_epoch while keeping the seed at the real epoch.
@@ -186,7 +192,7 @@ extern "C" int emberpow_core_ensure(void* h, int height, int* regenerated)
     int seed_epoch = 0, light_epoch = 0, full_epoch = 0;
     pp_dag_epochs(kPpEmberpow, epoch, &seed_epoch, &light_epoch, &full_epoch);
     bool ok = s->dag.ensure(seed_epoch, light_epoch, full_epoch, &re, false, &kPpEmberpow,
-                            emberpow_cooling, s->thr_id);
+                            emberpow_dag_control, s->thr_id);
     if (ok && s->dag.building()) return -1;
     if (regenerated) *regenerated = re ? 1 : 0;
     return ok ? 1 : 0;
@@ -242,7 +248,7 @@ extern "C" int emberpow_core_selftest(void* h, int height)
 }
 
 extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint64_t start_nonce,
-    const unsigned char* target32, int height, uint32_t throughput,
+    const unsigned char* target32, int height, uint32_t throughput, int duty,
     uint64_t* nonce_out, unsigned char* mix_out, unsigned char* final_out)
 {
     core_state* s = static_cast<core_state*>(h);
@@ -267,6 +273,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     uint64_t target64 = target_top64(target32);
     uint32_t hack_false = 0;
     void* args[] = { &dhdr, &start, &ddag, &target64, &dres, &hack_false };
+    const auto begin = emberpow::clock::now();
     if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;
 
@@ -274,6 +281,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     ppmulti_result r;
     if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
         return -1;
+    s->next_launch = emberpow::next_launch(begin, emberpow::clock::now(), duty);
     if (!r.found) return 0;
 
     const uint64_t nonce = start_nonce + r.nonce_lo;

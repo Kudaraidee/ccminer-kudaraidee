@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include "emberpow_core.h"
+#include "emberpow_thermal.h"
 
 #include "miner.h"
 #include "cuda/helper.cuh"
@@ -29,11 +30,30 @@
 
 static void*    s_core[MAX_GPUS]   = { 0 };
 static bool     s_init[MAX_GPUS]   = { 0 };
+static emberpow::clock::time_point s_progress_log[MAX_GPUS];
+static uint32_t s_last_batch[MAX_GPUS] = {};
 static double   s_build_seconds[MAX_GPUS] = { 0 };
 static bool     s_selftested[MAX_GPUS] = { 0 };
 static uint64_t s_cursor[MAX_GPUS] = { 0 };
 static uint32_t s_sig[MAX_GPUS]    = { 0 };
 static bool     s_sig_set[MAX_GPUS] = { 0 };
+
+extern "C" int emberpow_dag_control(int thr_id, uint32_t done, uint32_t total, double seconds)
+{
+	const int duty = emberpow_duty(thr_id);
+	const auto now = emberpow::clock::now();
+	if (!opt_quiet && (!done || !duty || now >= s_progress_log[thr_id])) {
+		s_progress_log[thr_id] = now + std::chrono::seconds(5);
+		if (done && seconds > 0) {
+			const double eta = seconds * (total - done) / done;
+			gpulog(LOG_INFO, thr_id, "EmberPow DAG %.2f%%, ETA %.0f s%s",
+				100.0 * done / total, eta, duty ? "" : " (paused, excludes cooling)");
+		} else {
+			gpulog(LOG_INFO, thr_id, "EmberPow DAG 0%%, estimating time remaining");
+		}
+	}
+	return duty;
+}
 
 extern "C" void emberpow_log_jit(int thr_id, uint64_t period, const char* status,
     double compile_ms, double lookup_ms, uint64_t hits, uint64_t misses)
@@ -86,7 +106,7 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 		s_core[thr_id] = emberpow_core_create(sm_arch, thr_id);
 		if (!s_core[thr_id]) { gpulog(LOG_ERR, thr_id, "EmberPow: core init failed"); return 0; }
 
-		gpulog(LOG_INFO, thr_id, "Intensity set to %g, %u cuda threads",
+		gpulog(LOG_INFO, thr_id, "Configured intensity %g, %u CUDA threads",
 			throughput2intensity(throughput), throughput);
 		s_init[thr_id] = true;
 	}
@@ -107,10 +127,10 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	if (regenerated) {
 		s_selftested[thr_id] = false;
 		if (!opt_quiet)
-			gpulog(LOG_INFO, thr_id, "EmberPow DAG ready (height %u, %.2f s excluding pauses)",
+			gpulog(LOG_INFO, thr_id, "EmberPow DAG ready 100%% (height %u, %.2f s excluding pauses)",
 				work->height, s_build_seconds[thr_id]);
 		s_build_seconds[thr_id] = 0;
-		if (emberpow_cooling(thr_id)) { *hashes_done = 0; return 0; }
+		if (!emberpow_duty(thr_id)) { *hashes_done = 0; return 0; }
 	}
 
 	if (!s_selftested[thr_id]) {
@@ -121,6 +141,17 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 			*hashes_done = 0;
 			return 0;
 		}
+	}
+
+	const int duty = emberpow_duty(thr_id);
+	if (!duty) { *hashes_done = 0; return 0; }
+	throughput = emberpow::batch_size(throughput, duty, 256);
+	if (api_thr_id != -1) api_set_throughput(thr_id, throughput);
+	if (throughput != s_last_batch[thr_id]) {
+		s_last_batch[thr_id] = throughput;
+		if (!opt_quiet)
+			gpulog(LOG_INFO, thr_id, "EmberPow intensity %.2f, %u threads, target duty %d%%",
+				throughput2intensity(throughput), throughput, duty);
 	}
 
 	// Job signature: reset the nonce cursor on a genuinely new job (see sha256dv).
@@ -139,7 +170,7 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	uint64_t found_nonce = 0;
 	unsigned char mix[32], final[32];
 	int rc = emberpow_core_search(s_core[thr_id], work->kawpow_header, start_nonce,
-		work->kawpow_target, (int)work->height, throughput, &found_nonce, mix, final);
+		work->kawpow_target, (int)work->height, throughput, duty, &found_nonce, mix, final);
 
 	if (rc == -1) {
 		*hashes_done = 0;
@@ -173,6 +204,7 @@ extern "C" void free_emberpow(int thr_id)
 	if (!s_init[thr_id]) return;
 	if (s_core[thr_id]) { emberpow_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
 	s_build_seconds[thr_id] = 0;
+	s_last_batch[thr_id] = 0;
 	s_sig_set[thr_id] = false;
 	s_selftested[thr_id] = false;
 	s_init[thr_id] = false;

@@ -180,7 +180,11 @@ std::string gen_device_entry(const pp_params& p)
       << "    const uint32_t* __restrict__ header, uint64_t start_nonce,\n"
       << "    const dag_t* __restrict__ g_dag,\n"
       << "    uint64_t target, ppmulti_result* __restrict__ result, uint32_t hack_false)\n{\n";
-    s << "    __shared__ uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
+    const bool ember = is_emberpow(p);
+    if (ember)
+        s << "    __shared__ __align__(16) uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
+    else
+        s << "    __shared__ uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
     s << "    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;\n";
     s << "    const uint64_t nonce = start_nonce + gid;\n";
     s << "    const uint32_t lane_id = threadIdx.x & (PROGPOW_LANES - 1);\n";
@@ -197,13 +201,22 @@ std::string gen_device_entry(const pp_params& p)
         s << "};\n";
     }
 
-    s << "    for (uint32_t word = threadIdx.x * PROGPOW_DAG_LOADS; word < PROGPOW_CACHE_WORDS;\n"
-      << "         word += blockDim.x * PROGPOW_DAG_LOADS) {\n"
-      << "        dag_t load = g_dag[word / PROGPOW_DAG_LOADS];\n"
-      << "        #pragma unroll\n"
-      << "        for (int i = 0; i < PROGPOW_DAG_LOADS; ++i) c_dag[word + i] = load.s[i];\n"
-      << "    }\n"
-      << "    __syncthreads();\n\n";
+    if (ember)
+    {
+        // Each thread transfers a naturally aligned 16-byte DAG entry.
+        s << "    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x)\n"
+          << "        reinterpret_cast<dag_t*>(c_dag)[i] = g_dag[i];\n";
+    }
+    else
+    {
+        s << "    for (uint32_t word = threadIdx.x * PROGPOW_DAG_LOADS; word < PROGPOW_CACHE_WORDS;\n"
+          << "         word += blockDim.x * PROGPOW_DAG_LOADS) {\n"
+          << "        dag_t load = g_dag[word / PROGPOW_DAG_LOADS];\n"
+          << "        #pragma unroll\n"
+          << "        for (int i = 0; i < PROGPOW_DAG_LOADS; ++i) c_dag[word + i] = load.s[i];\n"
+          << "    }\n";
+    }
+    s << "    __syncthreads();\n\n";
 
     // Initial keccak seed for this thread's own nonce.
     const bool zano = p.seal_mode == PP_SEAL_ZANO;
@@ -223,24 +236,29 @@ std::string gen_device_entry(const pp_params& p)
           << "        for (int i = 0; i < 8; ++i) state2[i] = state[i];\n";
     s << "    }\n\n";
 
+    // The first two FNV steps depend only on the nonce, not the lane.
+    // Share their results across all 16 lanes instead of repeating them.
+    if (ember)
+        s << "    const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, state2[0]);\n"
+          << "    const uint32_t w = fnv1a_d(z, state2[1]);\n";
     s << "    uint32_t digest[8];\n";
     s << "    #pragma unroll 1\n";
     s << "    for (uint32_t h = 0; h < PROGPOW_LANES; ++h) {\n";
     s << "        uint32_t mix[PROGPOW_REGS];\n";
-    s << "        const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, state2[0], h, PROGPOW_LANES);\n";
-    s << "        const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, state2[1], h, PROGPOW_LANES);\n";
-    s << "        fill_mix(s0, s1, lane_id, mix);\n\n";
+    s << "        const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "z" : "state2[0]") << ", h, PROGPOW_LANES);\n";
+    s << "        const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "w" : "state2[1]") << ", h, PROGPOW_LANES);\n";
+    s << "        " << (ember ? "fill_mix_zw" : "fill_mix") << "(s0, s1, lane_id, mix);\n\n";
     s << "        #pragma unroll 1\n";
     s << "        for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
     // EmberPow always passes zero. Specialize the inlined round so the compiler
     // can remove both conditional fences while retaining the shared launch ABI.
     s << "            progPowLoop(loop, mix, g_dag, c_dag, "
-      << (is_emberpow(p) ? "0u" : "hack_false") << ");\n\n";
+      << (ember ? "0u" : "hack_false") << ");\n\n";
     s << "        uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
     s << "        #pragma unroll\n";
     s << "        for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
     s << "        uint32_t dt[8];\n";
-    if (zano || is_emberpow(p))
+    if (zano || ember)
     {
         static_assert(PP_LANES == 16, "Pairwise digest reduction requires 16 lanes");
         // Lanes 0..7 each fold their own digest with the digest from lane + 8.

@@ -16,7 +16,8 @@ extern "C" {
 #endif
 
 // Callbacks on the mining thread only.
-int emberpow_cooling(int thr_id);
+int emberpow_duty(int thr_id);
+int emberpow_dag_control(int thr_id, uint32_t done, uint32_t total, double seconds);
 void emberpow_log_jit(int thr_id, uint64_t period, const char* status, double compile_ms,
                       double lookup_ms, uint64_t hits, uint64_t misses);
 
@@ -38,7 +39,7 @@ int emberpow_core_selftest(void* h, int height);
 // host re-verification, filling *nonce_out, mix_out[32] and final_out[32] (the
 // final hash, MSB-first, for share-diff display); else 0.
 int emberpow_core_search(void* h, const unsigned char* header32, uint64_t start_nonce,
-    const unsigned char* target32, int height, uint32_t throughput,
+    const unsigned char* target32, int height, uint32_t throughput, int duty,
     uint64_t* nonce_out, unsigned char* mix_out, unsigned char* final_out);
 
 #ifdef __cplusplus

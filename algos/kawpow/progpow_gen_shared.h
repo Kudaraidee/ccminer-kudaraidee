@@ -128,12 +128,8 @@ __device__ uint32_t kiss99(kiss99_t* st)
     return (((st->z << 16) + st->w) ^ st->jcong) + st->jsr;
 }
 
-// Expand the per-nonce keccak seed into this lane's 32-register mix state.
-// Identical to progpow::init_mix's per-lane KISS99 seeding.
-__device__ __forceinline__ void fill_mix(uint32_t seed0, uint32_t seed1, uint32_t lane_id, uint32_t* mix)
+__device__ __forceinline__ void fill_mix_zw(uint32_t z, uint32_t w, uint32_t lane_id, uint32_t* mix)
 {
-    const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, seed0);
-    const uint32_t w = fnv1a_d(z, seed1);
     kiss99_t st;
     st.z = z; st.w = w;
     st.jsr = fnv1a_d(w, lane_id);
@@ -141,6 +137,15 @@ __device__ __forceinline__ void fill_mix(uint32_t seed0, uint32_t seed1, uint32_
     #pragma unroll
     for (int i = 0; i < PROGPOW_REGS; i++)
         mix[i] = kiss99(&st);
+}
+
+// Expand the per-nonce keccak seed into this lane's 32-register mix state.
+// Identical to progpow::init_mix's per-lane KISS99 seeding.
+__device__ __forceinline__ void fill_mix(uint32_t seed0, uint32_t seed1, uint32_t lane_id, uint32_t* mix)
+{
+    const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, seed0);
+    const uint32_t w = fnv1a_d(z, seed1);
+    fill_mix_zw(z, w, lane_id, mix);
 }
 
 // Round constants at file scope and in __constant__, NOT inside the function:

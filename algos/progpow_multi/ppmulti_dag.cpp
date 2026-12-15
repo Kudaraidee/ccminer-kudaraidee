@@ -6,6 +6,8 @@
 
 #include "ppmulti_dag.h"
 #include "ppmulti_epoch.h"
+#include "../emberpow/emberpow_thermal.h"
+#include <thread>
 
 #include "../kawpow/ethash/ethash.hpp"
 #include "../kawpow/ethash/ethash-internal.hpp"
@@ -29,16 +31,17 @@ void ppmulti_dag::release()
     if (d_light_) { cudaFree(d_light_); d_light_ = nullptr; }
     host_.reset();
     next_node_ = 0;
+    build_seconds_ = 0;
     epoch_ = -1;
     items_ = 0;
 }
 
 bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated, bool zano,
-                          const pp_params* p, int (*pause)(int), int thr_id)
+                          const pp_params* p, dag_control control, int thr_id)
 {
     if (regenerated) *regenerated = false;
     if (host_ && host_->epoch_number == seed_epoch && building())
-        return finish_emberpow(regenerated, pause, thr_id);
+        return finish_emberpow(regenerated, control, thr_id);
     if (d_dag_ && seed_epoch == epoch_)
         return true;  // already resident
 
@@ -89,7 +92,7 @@ bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* 
             return false;
         }
         host_ = std::move(ctx);
-        return finish_emberpow(regenerated, pause, thr_id);
+        return finish_emberpow(regenerated, control, thr_id);
     }
     if ((e = kawpow_generate_dag_cpu(d_light_, d_dag_, dag_nodes, light_nodes, zano ? 256 : 512)) != cudaSuccess) goto fail;
 
@@ -108,12 +111,17 @@ fail:
     return false;
 }
 
-bool ppmulti_dag::finish_emberpow(bool* regenerated, int (*pause)(int), int thr_id)
+bool ppmulti_dag::finish_emberpow(bool* regenerated, dag_control control, int thr_id)
 {
     const uint32_t nodes = host_->full_dataset_num_items * 2u;
-    constexpr uint32_t chunk = 1u << 19;
+    using emberpow::clock;
     while (next_node_ < nodes) {
-        if (pause && pause(thr_id)) return true;
+        const int duty = control ? control(thr_id, next_node_, nodes, build_seconds_) : 100;
+        if (!duty) return true;
+        // Short bursts limit overshoot on display GPUs. Throttle on measured
+        // GPU time, and exclude time spent parked from the ETA.
+        const uint32_t chunk = emberpow::batch_size(1u << 17, duty, 128);
+        const auto begin = clock::now();
         const uint32_t end = nodes - next_node_ > chunk ? next_node_ + chunk : nodes;
         const auto err = emberpow_dag_chunk(d_light_, d_dag_, next_node_, end);
         if (err != cudaSuccess) {
@@ -122,6 +130,10 @@ bool ppmulti_dag::finish_emberpow(bool* regenerated, int (*pause)(int), int thr_
             return false;
         }
         next_node_ = end;
+        const auto finish = clock::now();
+        if (duty < 100 && end < nodes)
+            std::this_thread::sleep_until(emberpow::next_launch(begin, finish, duty));
+        build_seconds_ += std::chrono::duration<double>(clock::now() - begin).count();
     }
     cudaFree(d_light_);
     d_light_ = nullptr;
