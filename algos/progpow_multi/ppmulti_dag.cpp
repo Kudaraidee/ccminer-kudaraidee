@@ -57,6 +57,21 @@ bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* 
 
     release();
 
+    // EmberPow fixes the DAG at a single epoch (e.g. 192 = 2.5 GiB). On 3-4 GB
+    // cards with a desktop environment there may not be enough free, contiguous
+    // VRAM for the full DAG plus the CUDA context. Check ahead so the error
+    // message is actionable instead of a cryptic cudaMalloc failure.
+    size_t free_vram = 0, total_vram = 0;
+    cudaMemGetInfo(&free_vram, &total_vram);
+    const size_t needed = dag_bytes + light_bytes + (size_t)256 * 1024 * 1024;  // +256 MiB CUDA context slack
+    if (free_vram < needed) {
+        fprintf(stderr,
+            "ppmulti_dag: not enough free VRAM for EmberPow DAG (need ~%zu MiB, have ~%zu MiB). "
+            "EmberPow requires a fixed ~2.5 GiB DAG; close other GPU programs or use a card with more VRAM.\n",
+            needed / (1024 * 1024), free_vram / (1024 * 1024));
+        return false;
+    }
+
     cudaError_t e;
     if ((e = cudaMalloc(&d_light_, light_bytes)) != cudaSuccess) goto fail;
     if ((e = cudaMemcpy(d_light_, ctx->light_cache, light_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) goto fail;
