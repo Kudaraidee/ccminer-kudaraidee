@@ -364,7 +364,7 @@ std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t
     s << "\n// ProgPoW program (" << (p.name ? p.name : "progpow") << ") for period " << period << "\n";
     s << gen_progpowloop(p, period, false);
     s << gen_device_entry(p, false);
-    if (sm_arch == 86 && is_emberpow(p)) {
+    if (sm_arch >= 86 && is_emberpow(p)) {
         s << gen_progpowloop(p, period, true);
         s << gen_device_entry(p, true);
     }
@@ -389,7 +389,7 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
         return true;
     }
 
-    if (sm_arch_ == 86 && is_emberpow(params_) && compile(period, num_items, fn, true))
+    if (sm_arch_ >= 86 && is_emberpow(params_) && compile(period, num_items, fn, true))
         return true;
     return compile(period, num_items, fn, false);
 }
