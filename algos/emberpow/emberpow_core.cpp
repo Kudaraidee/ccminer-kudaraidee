@@ -291,7 +291,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     // than 256 on shared-memory-limited ProgPoW kernels. Pascal/Volta keep 256.
     const bool use_512 = ampere && duty == 100;
     const uint32_t tpb = use_512 ? 512u : 256u;
-    if (use_512 && !tune.disabled && tune.mode() != tuning::baseline) fn = ampere;
+    if (use_512 && ampere) fn = ampere;
 
     // Restore the real header after testing, and clear only the atomic count.
     if (cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
