@@ -333,6 +333,7 @@ Options:\n\
 			jackpot		JHA v8\n\
 			jha		JHA (Jackpothash)\n\
 			kawpow		KawPoW (Ravencoin)\n\
+			emberpow	EmberPow (Nember)\n\
 			keccak		Deprecated Keccak-256\n\
 			keccakc		Keccak-256 (CreativeCoin)\n\
 			lbry		LBRY Credits (Sha/Ripemd)\n\
@@ -2186,6 +2187,7 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 		case ALGO_SIA:
 		case ALGO_SHA256DV:
 		case ALGO_KAWPOW:
+		case ALGO_EMBERPOW:
 		case ALGO_MEOWPOW:
 		case ALGO_EVRPROGPOW:
 		case ALGO_FIROPOW:
@@ -2525,6 +2527,7 @@ header_done:
 				work_set_target(work, sctx->job.diff / opt_difficulty);
 			break;
 		case ALGO_KAWPOW:
+		case ALGO_EMBERPOW:
 		case ALGO_MEOWPOW:
 		case ALGO_EVRPROGPOW:
 		case ALGO_FIROPOW:
@@ -3496,6 +3499,9 @@ static void *miner_thread(void *userdata)
 			break;
 		case ALGO_KAWPOW:
 			rc = scanhash_kawpow(thr_id, &work, max_nonce, &hashes_done);
+			break;
+		case ALGO_EMBERPOW:
+			rc = scanhash_emberpow(thr_id, &work, max_nonce, &hashes_done);
 			break;
 		case ALGO_MEOWPOW:
 			rc = scanhash_meowpow(thr_id, &work, max_nonce, &hashes_done);

@@ -47,6 +47,7 @@ ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  cuda/intensity_autotune.cuh \
 			  algos/kawpow/cuda_kawpow.cu \
 			  algos/kawpow/kawpow.cpp algos/kawpow/kawpow_core.cpp \
+			  algos/emberpow/emberpow.cpp algos/emberpow/emberpow_core.cpp \
 			  algos/xhash/xhash.cpp algos/xhash/xhash_core.cpp algos/xhash/xhash_cuda.cu \
 			  algos/xhash/vendor/xhash/lib/xhash/xhash.cpp algos/xhash/vendor/xhash/lib/xhash/primes.c \
 			  algos/xhash/vendor/xhash/lib/sha3/sha3.c algos/xhash/vendor/xhash/lib/keccak/keccak.c \

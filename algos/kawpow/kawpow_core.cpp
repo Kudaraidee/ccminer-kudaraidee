@@ -101,7 +101,7 @@ extern "C" int kawpow_core_ensure(void* h, int height, int* regenerated)
     const int epoch = height / kPpKawpow.epoch_length;
     int seed_epoch = 0, light_epoch = 0, full_epoch = 0;
     pp_dag_epochs(kPpKawpow, epoch, &seed_epoch, &light_epoch, &full_epoch);
-    bool ok = s->dag.ensure(seed_epoch, light_epoch, full_epoch, &re);
+    bool ok = s->dag.ensure(seed_epoch, light_epoch, full_epoch, &re, false, &kPpKawpow);
     if (regenerated) *regenerated = re ? 1 : 0;
     return ok ? 1 : 0;
 }

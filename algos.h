@@ -110,6 +110,7 @@ enum sha_algos {
 	ALGO_X25X,
 	ALGO_CURVEHASH,
 	ALGO_KAWPOW,
+	ALGO_EMBERPOW,
 	ALGO_MEOWPOW,
 	ALGO_EVRPROGPOW,
 	ALGO_FIROPOW,
@@ -144,9 +145,9 @@ extern volatile enum sha_algos opt_algo;
 // uses kawpow_seed to select its epoch (see algos/xhash/).
 static inline int is_progpow_algo(int a)
 {
-	return a == ALGO_KAWPOW || a == ALGO_MEOWPOW || a == ALGO_EVRPROGPOW ||
-	       a == ALGO_FIROPOW || a == ALGO_MERAKI || a == ALGO_XHASH ||
-	       a == ALGO_PROGPOWZ;
+	return a == ALGO_KAWPOW || a == ALGO_EMBERPOW || a == ALGO_MEOWPOW ||
+	       a == ALGO_EVRPROGPOW || a == ALGO_FIROPOW || a == ALGO_MERAKI ||
+	       a == ALGO_XHASH || a == ALGO_PROGPOWZ;
 }
 
 static const char *algo_names[] = {
@@ -261,6 +262,7 @@ static const char *algo_names[] = {
 	"x25x",
 	"curvehash",
 	"kawpow",
+	"emberpow",
 	"meowpow",
 	"evrprogpow",
 	"firopow",

@@ -29,7 +29,8 @@ void ppmulti_dag::release()
     items_ = 0;
 }
 
-bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated, bool zano)
+bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated, bool zano,
+                          const pp_params* p)
 {
     if (regenerated) *regenerated = false;
     if (d_dag_ && seed_epoch == epoch_)
@@ -40,7 +41,7 @@ bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* 
     // see ppmulti_epoch.h). Its l1_cache is host-side only, used by the host
     // reference hash -- the kernel stages its L1 out of the DAG instead.
     ethash::epoch_context_ptr ctx{
-        pp_create_epoch_context(seed_epoch, light_epoch, full_epoch, zano), ethash_destroy_epoch_context};
+        pp_create_epoch_context(seed_epoch, light_epoch, full_epoch, zano, p), ethash_destroy_epoch_context};
     if (!ctx)
     {
         fprintf(stderr, "ppmulti_dag: create_epoch_context(seed %d light %d full %d) OOM\n",

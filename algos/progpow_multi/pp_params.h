@@ -43,4 +43,13 @@ typedef struct pp_params
     //     offset = (init_mul - 1) * 128: EvrProgPow 3x -> 256, Firo 1.5x -> 64.
     //     The light cache stays standard. 0 = standard full dataset.
     int dag_full_epoch_offset;
+    // (c) EmberPow: when > 0, both light cache and full dataset are sized for
+    //     this fixed ethash epoch regardless of block height (EmberPow: epoch 192,
+    //     i.e. a fixed 2.5 GiB dataset). The seed chain still advances with the
+    //     real epoch so the seedhash matches. 0 = standard ethash sizing.
+    int dag_fixed_epoch;
+    // (d) EmberPow: when non-null, the epoch-0 seed is keccak256(this 32-byte
+    //     value) instead of keccak256(zero_32). Used for the Nember "Nember"
+    //     seed chain. NULL = standard KawPow/RVN seed chain.
+    const uint8_t* epoch_seed_init;
 } pp_params;

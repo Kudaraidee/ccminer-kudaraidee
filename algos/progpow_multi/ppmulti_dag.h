@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include "pp_params.h"
 
 class ppmulti_dag
 {
@@ -22,7 +23,9 @@ public:
     // and seeded with seed_epoch; the full dataset (DAG) is sized for full_epoch
     // (see ppmulti_epoch.h for the per-variant epochs). Returns true on success;
     // sets *regenerated to whether a (re)build happened this call (optional).
-    bool ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated = nullptr, bool zano = false);
+    // `p` selects the variant's pp_params (DAG sizing + epoch seed chain).
+    bool ensure(int seed_epoch, int light_epoch, int full_epoch,
+                bool* regenerated = nullptr, bool zano = false, const pp_params* p = nullptr);
 
     void release();
 
