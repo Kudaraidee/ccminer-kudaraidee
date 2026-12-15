@@ -23,9 +23,7 @@ static const pp_params kPpEmberpow = {
     /*cnt_math     */ 18,
     /*cnt_dag      */ 64,
     /*seal_mode    */ PP_SEAL_SEEDWORDS,
-    /*seed_words   */ { 0x0000004e, 0x00000045, 0x0000004d, 0x00000042, 0x00000045,   // NEMBER
-                        0x0000002d, 0x00000045, 0x0000004d, 0x00000042, 0x0000004f,   // -EMBER
-                        0x00000050, 0x0000004f, 0x00000057 },                        // POW
+    /*seed_words   */ { 'N', 'E', 'M', 'B', 'E', 'R', '-', 'E', 'M', 'B', 'E', 'R', 'P', 'O', 'W' },
     /*name         */ "emberpow",
     /*dagchange_epoch*/ 0,
     /*dag_epoch_mul*/ 0,

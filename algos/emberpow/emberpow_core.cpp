@@ -19,7 +19,7 @@
 #include "../kawpow/ethash/ethash.hpp"
 #include "../kawpow/ethash/ethash.h"
 #include "../kawpow/ethash/ethash-internal.hpp"  // ethash::is_less_or_equal
-#include "../kawpow/ethash/progpow.hpp"
+#include "../progpow_multi/progpow_pp.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -113,7 +113,7 @@ extern "C" int emberpow_core_ensure(void* h, int height, int* regenerated)
 extern "C" int emberpow_core_selftest(void* h, int height)
 {
     core_state* s = static_cast<core_state*>(h);
-    const uint64_t period = (uint64_t)height / 3u;
+    const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
     const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
     CUfunction fn;
     if (!s->jit->get(period, items, &fn)) return 0;
@@ -145,13 +145,13 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     // Verify whichever lane's nonce the kernel reported against the host.
     const uint64_t nonce = start + r.nonce_lo;
     ethash::hash256 h256 = header_from_bytes(hdr);
-    ethash::result hr = progpow::hash(host_ctx_for(s, height), height, h256, nonce);
+    ethash::result hr = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, h256, nonce);
     if (memcmp(r.mix, hr.mix_hash.bytes, 32) != 0 ||
         memcmp(r.final, hr.final_hash.bytes, 32) != 0)
         return 0;
     // Negative: a flipped header bit must change the final hash.
     h256.bytes[0] ^= 0x01;
-    ethash::result hr2 = progpow::hash(host_ctx_for(s, height), height, h256, nonce);
+    ethash::result hr2 = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, h256, nonce);
     if (memcmp(hr2.final_hash.bytes, hr.final_hash.bytes, 32) == 0)
         return 0;
     return 1;
@@ -162,7 +162,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     uint64_t* nonce_out, unsigned char* mix_out, unsigned char* final_out)
 {
     core_state* s = static_cast<core_state*>(h);
-    const uint64_t period = (uint64_t)height / 3u;
+    const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
     const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
     CUfunction fn;
     if (!s->jit->get(period, items, &fn)) return -1;
@@ -192,12 +192,12 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
 
     const uint64_t nonce = start_nonce + r.nonce_lo;
     ethash::hash256 hh = header_from_bytes(header32);
-    ethash::result hr = progpow::hash(host_ctx_for(s, height), height, hh, nonce);
+    ethash::result hr = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, hh, nonce);
     ethash::hash256 boundary;
     memcpy(boundary.bytes, target32, 32);
     // Authoritative full 256-bit target check on the freshly-recomputed hash
     // (the GPU's own final/mix are only trusted by the self-test). Using
-    // is_less_or_equal here avoids progpow::verify recomputing the whole mix.
+    // is_less_or_equal here avoids recomputing the whole mix.
     if (!ethash::is_less_or_equal(hr.final_hash, boundary))
         return -2;  // GPU flagged but host rejected (local reject, never submitted)
 
