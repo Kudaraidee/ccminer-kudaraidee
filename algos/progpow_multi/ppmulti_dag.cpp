@@ -63,7 +63,7 @@ bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* 
     // message is actionable instead of a cryptic cudaMalloc failure.
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
-    const size_t needed = dag_bytes + light_bytes + (size_t)256 * 1024 * 1024;  // +256 MiB CUDA context slack
+    const size_t needed = dag_bytes + light_bytes + (size_t)64 * 1024 * 1024;   // +64 MiB CUDA context slack
     if (free_vram < needed) {
         fprintf(stderr,
             "ppmulti_dag: not enough free VRAM for EmberPow DAG (need ~%zu MiB, have ~%zu MiB). "
