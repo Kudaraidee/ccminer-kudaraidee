@@ -2594,9 +2594,11 @@ extern "C" int emberpow_duty(int thr_id)
 	const auto now = emberpow::clock::now();
 	const bool was_missing = control.missing, was_cooling = control.cooling;
 	const int duty = control.update(temp, limit, resume, now);
+	// No temperature sensor available (headless, root, non-NVML): keep mining
+	// at full duty instead of pausing. A missing sensor should not stop EmberPow.
+	int effective_duty = control.missing ? 100 : duty;
 	if (control.missing && !was_missing)
-		gpulog(LOG_WARNING, thr_id, "EmberPow: temperature unavailable, %s",
-			limit > 0 ? "paused until sensor recovers" : "protection disabled");
+		gpulog(LOG_WARNING, thr_id, "EmberPow: temperature unavailable, mining at full duty");
 	if (!control.missing && was_missing)
 		gpulog(LOG_INFO, thr_id, "EmberPow: temperature sensor restored (%.0f C)", temp);
 	if (control.cooling && !was_cooling)
@@ -2606,11 +2608,11 @@ extern "C" int emberpow_duty(int thr_id)
 	if (!opt_quiet && now >= control.next_log) {
 		control.next_log = now + std::chrono::seconds(5);
 		if (control.missing)
-			gpulog(LOG_INFO, thr_id, "EmberPow: temperature unavailable, target duty %d%%", duty);
+			gpulog(LOG_INFO, thr_id, "EmberPow: temperature unavailable, target duty %d%%", effective_duty);
 		else
 			gpulog(LOG_INFO, thr_id, "EmberPow: %.0f C, target duty %d%%", temp, duty);
 	}
-	return duty;
+	return effective_duty;
 }
 
 static bool wanna_mine(int thr_id)
