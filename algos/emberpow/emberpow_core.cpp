@@ -35,6 +35,8 @@ class emberpow_jit
 {
     using module = std::unique_ptr<ppmulti_jit>;
     const int arch;
+    const int thr_id;
+    uint64_t hits = 0, misses = 0;
     module active;
     std::future<module> pending;
     uint64_t next_period = 0;
@@ -64,7 +66,7 @@ class emberpow_jit
     }
 
 public:
-    explicit emberpow_jit(int sm) : arch(sm), active(new ppmulti_jit(sm, kPpEmberpow)) {}
+    emberpow_jit(int sm, int id) : arch(sm), thr_id(id), active(new ppmulti_jit(sm, kPpEmberpow)) {}
     ~emberpow_jit()
     {
         // Join before the DAG and CUDA context are released.
@@ -73,13 +75,39 @@ public:
 
     bool get(uint64_t period, uint32_t items, CUfunction* fn)
     {
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        const char* status = nullptr;
         if (pending.valid() && next_period == period && next_items == items) {
+            const bool cached = pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             // Wait only when the requested kernel is already being compiled.
             auto ready = collect();
-            if (ready) active.swap(ready);
+            if (ready) {
+                active.swap(ready);
+                status = cached ? "HIT (prefetched)" : "MISS (waited for precompile)";
+                if (cached) ++hits; else ++misses;
+            }
         }
         // Cold start, skipped period or failed precompile: use the normal JIT.
-        if (!active->get(period, items, fn)) return false;
+        const int before = active->compiles();
+        if (!active->get(period, items, fn)) {
+            ++misses;
+            emberpow_log_jit(thr_id, period, "MISS (failed)", active->compile_ms(),
+                std::chrono::duration<double, std::milli>(clock::now() - start).count(), hits, misses);
+            return false;
+        }
+        if (!status) {
+            if (active->compiles() != before) {
+                status = "MISS (foreground)";
+                ++misses;
+            } else {
+                ++hits;
+            }
+        }
+        // Active-period hits occur on every scan. Report totals only on transitions.
+        if (status)
+            emberpow_log_jit(thr_id, period, status, active->compile_ms(),
+                std::chrono::duration<double, std::milli>(clock::now() - start).count(), hits, misses);
 
         if (pending.valid()) {
             if (next_period == period + 1 && next_items == items) return true;
@@ -104,20 +132,17 @@ public:
 
 struct core_state
 {
-    explicit core_state(int sm) : jit(sm) {}
+    core_state(int sm, int id) : thr_id(id), jit(sm, id) {}
+    const int thr_id;
     ppmulti_dag dag;
     emberpow_jit jit;
     uint32_t* d_header = nullptr;
     ppmulti_result* d_result = nullptr;
-    const ethash::epoch_context* host_ctx = nullptr;
-    int host_epoch = -1;
 
     ~core_state()
     {
         if (d_header) cudaFree(d_header);
         if (d_result) cudaFree(d_result);
-        if (host_ctx)
-            ethash_destroy_epoch_context(const_cast<ethash_epoch_context*>(host_ctx));
     }
 };
 
@@ -129,24 +154,6 @@ static uint64_t target_top64(const unsigned char* t)
     return v;
 }
 
-// Cached host epoch context (light path) for reverify + self-test.
-// EmberPow uses a fixed DAG epoch (192) and the Nember seed chain, so the
-// host context must match the GPU DAG: same seed_epoch (real epoch) but
-// light/full epochs pinned at dag_fixed_epoch, plus the custom seed chain.
-const ethash::epoch_context& host_ctx_for(core_state* s, int height)
-{
-    const int epoch = ethash::get_epoch_number(height);
-    if (!s->host_ctx || s->host_epoch != epoch) {
-        if (s->host_ctx)
-            ethash_destroy_epoch_context(const_cast<ethash_epoch_context*>(s->host_ctx));
-        int seed_epoch = epoch, light_epoch = epoch, full_epoch = epoch;
-        pp_dag_epochs(kPpEmberpow, epoch, &seed_epoch, &light_epoch, &full_epoch);
-        s->host_ctx = pp_create_epoch_context(seed_epoch, light_epoch, full_epoch, false, &kPpEmberpow);
-        s->host_epoch = epoch;
-    }
-    return *s->host_ctx;
-}
-
 ethash::hash256 header_from_bytes(const unsigned char* b)
 {
     ethash::hash256 h;
@@ -156,9 +163,9 @@ ethash::hash256 header_from_bytes(const unsigned char* b)
 
 } // namespace
 
-extern "C" void* emberpow_core_create(int sm_arch)
+extern "C" void* emberpow_core_create(int sm_arch, int thr_id)
 {
-    core_state* s = new core_state(sm_arch);
+    core_state* s = new core_state(sm_arch, thr_id);
     if (cudaMalloc(&s->d_header, 32) != cudaSuccess) { delete s; return nullptr; }
     if (cudaMalloc(&s->d_result, sizeof(ppmulti_result)) != cudaSuccess) { delete s; return nullptr; }
     return s;
@@ -178,7 +185,9 @@ extern "C" int emberpow_core_ensure(void* h, int height, int* regenerated)
     const int epoch = height / kPpEmberpow.epoch_length;
     int seed_epoch = 0, light_epoch = 0, full_epoch = 0;
     pp_dag_epochs(kPpEmberpow, epoch, &seed_epoch, &light_epoch, &full_epoch);
-    bool ok = s->dag.ensure(seed_epoch, light_epoch, full_epoch, &re, false, &kPpEmberpow);
+    bool ok = s->dag.ensure(seed_epoch, light_epoch, full_epoch, &re, false, &kPpEmberpow,
+                            emberpow_cooling, s->thr_id);
+    if (ok && s->dag.building()) return -1;
     if (regenerated) *regenerated = re ? 1 : 0;
     return ok ? 1 : 0;
 }
@@ -220,13 +229,13 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     // Verify whichever lane's nonce the kernel reported against the host.
     const uint64_t nonce = start + r.nonce_lo;
     ethash::hash256 h256 = header_from_bytes(hdr);
-    ethash::result hr = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, h256, nonce);
+    ethash::result hr = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, h256, nonce);
     if (memcmp(r.mix, hr.mix_hash.bytes, 32) != 0 ||
         memcmp(r.final, hr.final_hash.bytes, 32) != 0)
         return 0;
     // Negative: a flipped header bit must change the final hash.
     h256.bytes[0] ^= 0x01;
-    ethash::result hr2 = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, h256, nonce);
+    ethash::result hr2 = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, h256, nonce);
     if (memcmp(hr2.final_hash.bytes, hr.final_hash.bytes, 32) == 0)
         return 0;
     return 1;
@@ -269,7 +278,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
 
     const uint64_t nonce = start_nonce + r.nonce_lo;
     ethash::hash256 hh = header_from_bytes(header32);
-    ethash::result hr = progpow_pp::hash(host_ctx_for(s, height), kPpEmberpow, height, hh, nonce);
+    ethash::result hr = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, hh, nonce);
     ethash::hash256 boundary;
     memcpy(boundary.bytes, target32, 32);
     // Authoritative full 256-bit target check on the freshly-recomputed hash

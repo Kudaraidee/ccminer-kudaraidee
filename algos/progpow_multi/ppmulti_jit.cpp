@@ -22,6 +22,7 @@
 #include "ppmulti_jit.h"
 #include "../kawpow/progpow_gen_shared.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -332,6 +333,7 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
 
     const std::string src = ppmulti_progpow_source(params_, period, num_items);
     ++compiles_;
+    compile_ms_ = 0;
 
     nvrtcProgram prog;
     nvrtcResult nr = nvrtcCreateProgram(&prog, src.c_str(), "progpow.cu", 0, nullptr, nullptr);
@@ -344,7 +346,10 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
     char arch_opt[64];
     snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", sm_arch_);
     const char* opts[] = { arch_opt, "--std=c++14" };
+    const auto start = std::chrono::steady_clock::now();
     nr = nvrtcCompileProgram(prog, 2, opts);
+    compile_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
     if (nr != NVRTC_SUCCESS)
     {
         size_t log_size = 0;

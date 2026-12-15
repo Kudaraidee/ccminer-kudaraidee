@@ -17,6 +17,7 @@
 // Include the CUDA and core headers (which pull C++ standard headers) BEFORE
 // miner.h: miner.h macroizes `bool` via compat/stdbool.h, which the STL rejects
 // if it is parsed afterwards (codebase convention, cf. rinhash_scanhash.cpp).
+#include <chrono>
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include "emberpow_core.h"
@@ -28,10 +29,20 @@
 
 static void*    s_core[MAX_GPUS]   = { 0 };
 static bool     s_init[MAX_GPUS]   = { 0 };
+static double   s_build_seconds[MAX_GPUS] = { 0 };
 static bool     s_selftested[MAX_GPUS] = { 0 };
 static uint64_t s_cursor[MAX_GPUS] = { 0 };
 static uint32_t s_sig[MAX_GPUS]    = { 0 };
 static bool     s_sig_set[MAX_GPUS] = { 0 };
+
+extern "C" void emberpow_log_jit(int thr_id, uint64_t period, const char* status,
+    double compile_ms, double lookup_ms, uint64_t hits, uint64_t misses)
+{
+	if (!opt_quiet)
+		gpulog(LOG_INFO, thr_id, "EmberPow JIT period %llu: cache %s, NVRTC %.1f ms, lookup %.1f ms, hits %llu misses %llu",
+			(unsigned long long)period, status, compile_ms, lookup_ms,
+			(unsigned long long)hits, (unsigned long long)misses);
+}
 
 extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long* hashes_done)
 {
@@ -72,7 +83,7 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 		cudaGetDeviceProperties(&prop, dev_id);
 		const int sm_arch = prop.major * 10 + prop.minor;
 
-		s_core[thr_id] = emberpow_core_create(sm_arch);
+		s_core[thr_id] = emberpow_core_create(sm_arch, thr_id);
 		if (!s_core[thr_id]) { gpulog(LOG_ERR, thr_id, "EmberPow: core init failed"); return 0; }
 
 		gpulog(LOG_INFO, thr_id, "Intensity set to %g, %u cuda threads",
@@ -82,19 +93,34 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 
 	// Ensure the DAG for this job's epoch is resident (may block on epoch change).
 	int regenerated = 0;
-	if (!emberpow_core_ensure(s_core[thr_id], (int)work->height, &regenerated)) {
+	const auto started = std::chrono::steady_clock::now();
+	const int ready = emberpow_core_ensure(s_core[thr_id], (int)work->height, &regenerated);
+	if (ready < 0 || regenerated)
+		s_build_seconds[thr_id] += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+	if (ready < 0) { *hashes_done = 0; return 0; }
+	if (!ready) {
+		s_build_seconds[thr_id] = 0;
 		gpulog(LOG_ERR, thr_id, "EmberPow: DAG build failed for height %u", work->height);
 		*hashes_done = 0;
 		return 0;
 	}
-	if (regenerated && !opt_quiet)
-		gpulog(LOG_INFO, thr_id, "EmberPow DAG ready (height %u)", work->height);
+	if (regenerated) {
+		s_selftested[thr_id] = false;
+		if (!opt_quiet)
+			gpulog(LOG_INFO, thr_id, "EmberPow DAG ready (height %u, %.2f s excluding pauses)",
+				work->height, s_build_seconds[thr_id]);
+		s_build_seconds[thr_id] = 0;
+		if (emberpow_cooling(thr_id)) { *hashes_done = 0; return 0; }
+	}
 
 	if (!s_selftested[thr_id]) {
 		if (emberpow_core_selftest(s_core[thr_id], (int)work->height))
 			s_selftested[thr_id] = true;
-		else
-			gpulog(LOG_WARNING, thr_id, "EmberPow self-test FAILED (GPU/CPU mismatch)");
+		else {
+			gpulog(LOG_ERR, thr_id, "EmberPow self-test failed, skipping search");
+			*hashes_done = 0;
+			return 0;
+		}
 	}
 
 	// Job signature: reset the nonce cursor on a genuinely new job (see sha256dv).
@@ -146,6 +172,7 @@ extern "C" void free_emberpow(int thr_id)
 {
 	if (!s_init[thr_id]) return;
 	if (s_core[thr_id]) { emberpow_core_destroy(s_core[thr_id]); s_core[thr_id] = NULL; }
+	s_build_seconds[thr_id] = 0;
 	s_sig_set[thr_id] = false;
 	s_selftested[thr_id] = false;
 	s_init[thr_id] = false;

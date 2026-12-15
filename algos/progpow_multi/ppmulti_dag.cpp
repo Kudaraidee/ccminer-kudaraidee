@@ -2,8 +2,7 @@
 //
 // ProgPoW-family epoch/DAG state machine (see ppmulti_dag.h). Builds the ethash
 // light cache on the host with KawPoW's vendored reference, uploads it, and
-// generates the full DAG on the GPU via KawPoW's kawpow_generate_dag_cpu kernel
-// (reused verbatim -- the DAG is standard ethash and variant-independent).
+// generates the GPU DAG with the generic kernel or EmberPow fixed-size chunks.
 
 #include "ppmulti_dag.h"
 #include "ppmulti_epoch.h"
@@ -13,11 +12,14 @@
 #include "../kawpow/ethash/ethash.h"
 
 #include <cstdio>
+#include <utility>
 #include <cuda_runtime.h>
 
 // Reused from algos/kawpow/cuda_kawpow.cu (single definition in the binary).
 extern "C" cudaError_t kawpow_generate_dag_cpu(
     const uint32_t* d_light, uint32_t* d_dag, uint32_t dag_nodes, uint32_t light_nodes, uint32_t parents);
+
+extern "C" cudaError_t emberpow_dag_chunk(const uint32_t*, uint32_t*, uint32_t, uint32_t);
 
 ppmulti_dag::~ppmulti_dag() { release(); }
 
@@ -25,14 +27,18 @@ void ppmulti_dag::release()
 {
     if (d_dag_)   { cudaFree(d_dag_);   d_dag_ = nullptr; }
     if (d_light_) { cudaFree(d_light_); d_light_ = nullptr; }
+    host_.reset();
+    next_node_ = 0;
     epoch_ = -1;
     items_ = 0;
 }
 
 bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* regenerated, bool zano,
-                          const pp_params* p)
+                          const pp_params* p, int (*pause)(int), int thr_id)
 {
     if (regenerated) *regenerated = false;
+    if (host_ && host_->epoch_number == seed_epoch && building())
+        return finish_emberpow(regenerated, pause, thr_id);
     if (d_dag_ && seed_epoch == epoch_)
         return true;  // already resident
 
@@ -76,6 +82,15 @@ bool ppmulti_dag::ensure(int seed_epoch, int light_epoch, int full_epoch, bool* 
     if ((e = cudaMalloc(&d_light_, light_bytes)) != cudaSuccess) goto fail;
     if ((e = cudaMemcpy(d_light_, ctx->light_cache, light_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) goto fail;
     if ((e = cudaMalloc(&d_dag_, dag_bytes)) != cudaSuccess) goto fail;
+    if (p && p->dag_fixed_epoch == 192 && !zano) {
+        if (light_nodes != 655357) {
+            fprintf(stderr, "EmberPow: unexpected light cache size %u\n", light_nodes);
+            release();
+            return false;
+        }
+        host_ = std::move(ctx);
+        return finish_emberpow(regenerated, pause, thr_id);
+    }
     if ((e = kawpow_generate_dag_cpu(d_light_, d_dag_, dag_nodes, light_nodes, zano ? 256 : 512)) != cudaSuccess) goto fail;
 
     // The light cache is only needed during DAG generation.
@@ -91,4 +106,27 @@ fail:
     fprintf(stderr, "ppmulti_dag: epoch %d build failed: %s\n", seed_epoch, cudaGetErrorString(e));
     release();
     return false;
+}
+
+bool ppmulti_dag::finish_emberpow(bool* regenerated, int (*pause)(int), int thr_id)
+{
+    const uint32_t nodes = host_->full_dataset_num_items * 2u;
+    constexpr uint32_t chunk = 1u << 19;
+    while (next_node_ < nodes) {
+        if (pause && pause(thr_id)) return true;
+        const uint32_t end = nodes - next_node_ > chunk ? next_node_ + chunk : nodes;
+        const auto err = emberpow_dag_chunk(d_light_, d_dag_, next_node_, end);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "EmberPow DAG at node %u: %s\n", next_node_, cudaGetErrorString(err));
+            release();
+            return false;
+        }
+        next_node_ = end;
+    }
+    cudaFree(d_light_);
+    d_light_ = nullptr;
+    items_ = host_->full_dataset_num_items;
+    epoch_ = host_->epoch_number;
+    if (regenerated) *regenerated = true;
+    return true;
 }

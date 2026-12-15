@@ -232,6 +232,7 @@ static pthread_mutex_t submit_id_lock;
 // conditional mining
 uint8_t conditional_state[MAX_GPUS] = { 0 };
 double opt_max_temp = 0.0;
+static bool max_temp_configured = false;
 double opt_max_diff = -1.;
 double opt_max_rate = -1.;
 double opt_resume_temp = 0.;
@@ -478,7 +479,8 @@ Options:\n\
       --api-control-min-interval=N  Seconds between accepted state changes (default: 15)\n\
       --api-control-park-timeout=N  Milliseconds to wait for threads to idle (default: 30000)\n\
       --neb-dataset=PATH nebhash dataset file (default: neb-datasets.bin)\n\
-      --max-temp=N      Only mine if gpu temp is less than specified value\n\
+      --max-temp=N      Pause at GPU temperature N (EmberPow default 80 C, 0 disables)\n\
+      --resume-temp=N   Resume after cooling (EmberPow default 10 C below limit)\n\
       --max-rate=N[KMG] Only mine if net hashrate is less than specified value\n\
       --max-diff=N      Only mine if net difficulty is less than specified value\n\
                         Can be tuned with --resume-diff=N to set a resume value\n\
@@ -2574,6 +2576,39 @@ void restart_threads(void)
 		work_restart[i].restart = 1;
 }
 
+// Called on the owning miner thread, including between EmberPow DAG chunks.
+extern "C" int emberpow_cooling(int thr_id)
+{
+	static bool cooling[MAX_GPUS] = {};
+	static bool warned[MAX_GPUS] = {};
+	const double limit = max_temp_configured ? opt_max_temp : 80.0;
+	if (limit <= 0) return 0;
+	const double resume = opt_resume_temp > 0 && opt_resume_temp < limit ?
+		opt_resume_temp : (limit > 10 ? limit - 10 : limit * 0.9);
+	float temp = 0;
+#ifdef USE_WRAPNVML
+	temp = gpu_temp(&thr_info[thr_id].gpu);
+#endif
+	if (!(temp > 0)) {
+		if (!warned[thr_id])
+			gpulog(LOG_WARNING, thr_id, "EmberPow: temperature unavailable, paused until sensor recovers (--max-temp=0 disables protection)");
+		warned[thr_id] = true;
+		return 1;
+	}
+	if (warned[thr_id]) {
+		warned[thr_id] = false;
+		gpulog(LOG_INFO, thr_id, "EmberPow: temperature sensor restored (%.0f C)", temp);
+	}
+	if (!cooling[thr_id] && temp >= limit) {
+		cooling[thr_id] = true;
+		gpulog(LOG_WARNING, thr_id, "EmberPow: %.0f C, pausing GPU until %.1f C", temp, resume);
+	} else if (cooling[thr_id] && temp <= resume) {
+		cooling[thr_id] = false;
+		gpulog(LOG_INFO, thr_id, "EmberPow: %.0f C, resuming GPU", temp);
+	}
+	return cooling[thr_id];
+}
+
 static bool wanna_mine(int thr_id)
 {
 	bool state = true;
@@ -2584,7 +2619,7 @@ static bool wanna_mine(int thr_id)
 	if (api_ctl_wants_pause())
 		return false;
 
-	if (opt_max_temp > 0.0) {
+	if (opt_algo != ALGO_EMBERPOW && opt_max_temp > 0.0) {
 #ifdef USE_WRAPNVML
 		struct cgpu_info * cgpu = &thr_info[thr_id].gpu;
 		float temp = gpu_temp(cgpu);
@@ -3011,6 +3046,15 @@ static void *miner_thread(void *userdata)
 		if (opt_algo == ALGO_WILDKECCAK && !scratchpad_size) {
 			sleep(1);
 			if (!thr_id) pools[cur_pooln].wait_time += 1;
+			continue;
+		}
+
+		// Keep this GPU's DAG and nonce cursor while cooling. Other GPUs continue.
+		if (opt_algo == ALGO_EMBERPOW && emberpow_cooling(thr_id)) {
+			pthread_mutex_lock(&stats_lock);
+			thr_hashrates[thr_id] = 0;
+			pthread_mutex_unlock(&stats_lock);
+			sleep(1);
 			continue;
 		}
 
@@ -4995,6 +5039,7 @@ void parse_arg(int key, char *arg)
 		opt_cudaschedule = atoi(arg);
 		break;
 	case 1060: // max-temp
+		max_temp_configured = true;
 		d = atof(arg);
 		opt_max_temp = d;
 		break;

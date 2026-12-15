@@ -15,12 +15,17 @@
 extern "C" {
 #endif
 
+// Callbacks on the mining thread only.
+int emberpow_cooling(int thr_id);
+void emberpow_log_jit(int thr_id, uint64_t period, const char* status, double compile_ms,
+                      double lookup_ms, uint64_t hits, uint64_t misses);
+
 // Opaque per-GPU core handle.
-void* emberpow_core_create(int sm_arch);
+void* emberpow_core_create(int sm_arch, int thr_id);
 void  emberpow_core_destroy(void* h);
 
 // Ensure the DAG for `height`'s epoch is resident (may block on epoch change).
-// Returns 1 on success, 0 on failure; *regenerated (if non-null) is set to 1 if
+// Returns 1 on success, -1 on thermal pause, 0 on failure; *regenerated (if non-null) is set to 1 if
 // a (re)build happened this call.
 int emberpow_core_ensure(void* h, int height, int* regenerated);
 

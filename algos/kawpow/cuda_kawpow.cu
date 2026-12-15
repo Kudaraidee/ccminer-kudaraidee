@@ -170,6 +170,56 @@ extern "C" __global__ void kawpow_gpu_calculate_dag_item(
     for (int i = 0; i < 16; ++i) dst[i] = mix[i];
 }
 
+// EmberPow always uses the epoch-192 cache and 512 parents. Grouping
+// parents in sets of 16 makes the mix index constant after unrolling.
+__global__ void emberpow_dag_nodes(uint32_t start, const uint4* __restrict__ light,
+                                  uint4* __restrict__ dag, uint32_t end)
+{
+    constexpr uint32_t cache_nodes = 655357;
+    const uint32_t node = start + blockIdx.x * blockDim.x + threadIdx.x;
+    if (node >= end) return;
+
+    uint64_t state[8];
+    auto* mix = reinterpret_cast<uint32_t*>(state);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint4 v = light[(node % cache_nodes) * 4 + i];
+        mix[4*i] = v.x; mix[4*i+1] = v.y; mix[4*i+2] = v.z; mix[4*i+3] = v.w;
+    }
+    mix[0] ^= node;
+    sha3_512_64(state, state);
+    #pragma unroll 1
+    for (uint32_t base = 0; base < 512; base += 16) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t parent = fnv1(node ^ (base + j), mix[j]) % cache_nodes;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 v = light[parent * 4 + i];
+                mix[4*i]   = fnv1(mix[4*i],   v.x);
+                mix[4*i+1] = fnv1(mix[4*i+1], v.y);
+                mix[4*i+2] = fnv1(mix[4*i+2], v.z);
+                mix[4*i+3] = fnv1(mix[4*i+3], v.w);
+            }
+        }
+    }
+    sha3_512_64(state, state);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        dag[node * 4 + i] = make_uint4(mix[4*i], mix[4*i+1], mix[4*i+2], mix[4*i+3]);
+}
+
+// Bound each launch so the miner can sample temperature between chunks.
+extern "C" cudaError_t emberpow_dag_chunk(const uint32_t* light, uint32_t* dag,
+                                           uint32_t start, uint32_t end)
+{
+    constexpr unsigned threads = 128;
+    emberpow_dag_nodes<<<(end - start + threads - 1) / threads, threads>>>(start,
+        reinterpret_cast<const uint4*>(light), reinterpret_cast<uint4*>(dag), end);
+    const auto err = cudaGetLastError();
+    return err == cudaSuccess ? cudaStreamSynchronize(nullptr) : err;
+}
+
 // Host launcher: fill the whole DAG (dag_nodes 64-byte nodes) in chunks. Blocks
 // until done. Returns the last CUDA error.
 extern "C" cudaError_t kawpow_generate_dag_cpu(

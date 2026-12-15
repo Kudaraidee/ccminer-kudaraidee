@@ -37,11 +37,13 @@ public:
     ~ppmulti_jit();
 
     bool get(uint64_t period, uint32_t num_items, CUfunction* fn);
+    double compile_ms() const { return compile_ms_; }
     int compiles() const { return compiles_; }
 
 private:
     int sm_arch_;
     pp_params params_;
+    double compile_ms_ = 0;
     int compiles_ = 0;
     uint64_t cached_period_ = UINT64_MAX;
     uint32_t cached_items_ = 0;
