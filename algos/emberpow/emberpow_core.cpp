@@ -287,9 +287,11 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
             std::fprintf(stderr, "EmberPow GPU %d: SM86 test failed, using baseline\n", s->thr_id);
         }
     }
-    const int mode = eligible && !tune.disabled ? tune.mode() : tuning::baseline;
-    if (mode != tuning::baseline) fn = ampere;
-    const uint32_t tpb = mode == tuning::ampere512 ? 512 : 256;
+    // RTX 30/40 (sm_86/89/120): 512 threads per block hides DAG latency better
+    // than 256 on shared-memory-limited ProgPoW kernels. Pascal/Volta keep 256.
+    const bool use_512 = ampere && duty == 100;
+    const uint32_t tpb = use_512 ? 512u : 256u;
+    if (use_512 && !tune.disabled && tune.mode() != tuning::baseline) fn = ampere;
 
     // Restore the real header after testing, and clear only the atomic count.
     if (cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
