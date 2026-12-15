@@ -168,7 +168,7 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	if (!duty) { *hashes_done = 0; return 0; }
 	// Bound time to the next result and temperature sample. Keep explicit
 	// lower intensities, and use shorter bursts when thermally constrained.
-	const uint32_t cap = duty < 100 ? (1u << 17) : (1u << 19);
+	const uint32_t cap = duty < 100 ? (1u << 17) : (1u << 20);
 	throughput = emberpow::batch_size(throughput < cap ? throughput : cap, duty, 256);
 	if (api_thr_id != -1) api_set_throughput(thr_id, throughput);
 	if (!opt_quiet && s_intensity_log[thr_id].due(throughput, emberpow::clock::now()))
