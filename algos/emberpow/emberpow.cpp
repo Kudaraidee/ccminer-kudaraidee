@@ -59,10 +59,13 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 		}
 		// Bind the runtime primary context for the driver-API (NVRTC) launches.
 		if (cuInit(0) != CUDA_SUCCESS) { gpulog(LOG_ERR, thr_id, "EmberPow: cuInit failed"); return 0; }
-		CUdevice cudev; CUcontext cuctx = NULL;
-		cuDeviceGet(&cudev, dev_id);
-		cuDevicePrimaryCtxRetain(&cuctx, cudev);
-		cuCtxSetCurrent(cuctx);
+		// Initialize the runtime primary context without retaining another
+		// driver reference on every pause/resume cycle.
+		if (cudaFree(nullptr) != cudaSuccess) {
+			gpulog(LOG_ERR, thr_id, "EmberPow: CUDA context initialization failed");
+			*hashes_done = 0;
+			return 0;
+		}
 
 		// Derive this device's SM arch for NVRTC (--gpu-architecture=compute_XY).
 		cudaDeviceProp prop;
@@ -112,6 +115,11 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	int rc = emberpow_core_search(s_core[thr_id], work->kawpow_header, start_nonce,
 		work->kawpow_target, (int)work->height, throughput, &found_nonce, mix, final);
 
+	if (rc == -1) {
+		*hashes_done = 0;
+		gpulog(LOG_ERR, thr_id, "EmberPow: JIT, kernel execution or CUDA transfer failed");
+		return 0;
+	}
 	*hashes_done = throughput;
 	s_cursor[thr_id] += throughput;
 
@@ -129,8 +137,6 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 		gpu_increment_reject(thr_id);
 		if (!opt_quiet)
 			gpulog(LOG_WARNING, thr_id, "EmberPow result does not validate on CPU!");
-	} else if (rc < 0) {
-		gpulog(LOG_ERR, thr_id, "EmberPow: kernel launch/JIT failed");
 	}
 
 	return 0;

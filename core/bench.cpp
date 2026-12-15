@@ -134,6 +134,7 @@ void algo_free_all(int thr_id)
 	free_pearlhash(thr_id);
 	nebhash_free(thr_id);
 	free_kawpow(thr_id);
+	free_emberpow(thr_id);
 	free_meowpow(thr_id);
 	free_evrprogpow(thr_id);
 	free_firopow(thr_id);

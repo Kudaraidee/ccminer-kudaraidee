@@ -21,16 +21,92 @@
 #include "../kawpow/ethash/ethash-internal.hpp"  // ethash::is_less_or_equal
 #include "../progpow_multi/progpow_pp.hpp"
 
+#include <chrono>
+#include <future>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 
 namespace {
 
+// Only the scan thread accesses the active module. Each worker owns a separate
+// JIT and loads its module into the scan thread's CUDA context.
+class emberpow_jit
+{
+    using module = std::unique_ptr<ppmulti_jit>;
+    const int arch;
+    module active;
+    std::future<module> pending;
+    uint64_t next_period = 0;
+    uint32_t next_items = 0;
+
+    static module prepare(CUcontext ctx, int sm, uint64_t period, uint32_t items)
+    {
+        module jit(new ppmulti_jit(sm, kPpEmberpow));
+        if (cuCtxPushCurrent(ctx) != CUDA_SUCCESS)
+            return nullptr;
+        struct pop_context {
+            ~pop_context() { CUcontext popped; cuCtxPopCurrent(&popped); }
+        } guard;
+        CUfunction fn;
+        if (!jit->get(period, items, &fn)) return nullptr;
+        return jit;
+    }
+
+    module collect()
+    {
+        try {
+            return pending.get();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "EmberPow: precompile failed: %s\n", e.what());
+            return nullptr;
+        }
+    }
+
+public:
+    explicit emberpow_jit(int sm) : arch(sm), active(new ppmulti_jit(sm, kPpEmberpow)) {}
+    ~emberpow_jit()
+    {
+        // Join before the DAG and CUDA context are released.
+        if (pending.valid()) collect();
+    }
+
+    bool get(uint64_t period, uint32_t items, CUfunction* fn)
+    {
+        if (pending.valid() && next_period == period && next_items == items) {
+            // Wait only when the requested kernel is already being compiled.
+            auto ready = collect();
+            if (ready) active.swap(ready);
+        }
+        // Cold start, skipped period or failed precompile: use the normal JIT.
+        if (!active->get(period, items, fn)) return false;
+
+        if (pending.valid()) {
+            if (next_period == period + 1 && next_items == items) return true;
+            // A reorg or pool switch made this work obsolete. Never wait for it.
+            if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return true;
+            collect();
+        }
+        CUcontext ctx = nullptr;
+        if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx) {
+            next_period = period + 1;
+            next_items = items;
+            try {
+                pending = std::async(std::launch::async, prepare, ctx, arch, next_period, items);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "EmberPow: cannot start precompile: %s\n", e.what());
+            }
+        }
+        return true;
+    }
+};
+
 struct core_state
 {
-    int sm_arch = 86;
+    explicit core_state(int sm) : jit(sm) {}
     ppmulti_dag dag;
-    ppmulti_jit* jit = nullptr;
+    emberpow_jit jit;
     uint32_t* d_header = nullptr;
     ppmulti_result* d_result = nullptr;
     const ethash::epoch_context* host_ctx = nullptr;
@@ -38,7 +114,6 @@ struct core_state
 
     ~core_state()
     {
-        if (jit) delete jit;
         if (d_header) cudaFree(d_header);
         if (d_result) cudaFree(d_result);
         if (host_ctx)
@@ -83,9 +158,7 @@ ethash::hash256 header_from_bytes(const unsigned char* b)
 
 extern "C" void* emberpow_core_create(int sm_arch)
 {
-    core_state* s = new core_state();
-    s->sm_arch = sm_arch;
-    s->jit = new ppmulti_jit(sm_arch, kPpEmberpow);
+    core_state* s = new core_state(sm_arch);
     if (cudaMalloc(&s->d_header, 32) != cudaSuccess) { delete s; return nullptr; }
     if (cudaMalloc(&s->d_result, sizeof(ppmulti_result)) != cudaSuccess) { delete s; return nullptr; }
     return s;
@@ -116,14 +189,15 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
     const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
     CUfunction fn;
-    if (!s->jit->get(period, items, &fn)) return 0;
+    if (!s->jit.get(period, items, &fn)) return 0;
 
     unsigned char hdr[32];
     for (int i = 0; i < 32; i++) hdr[i] = (unsigned char)(i * 7 + 1);
     const uint64_t start = 0x0123456789abcd00ULL;
 
-    cudaMemcpy(s->d_header, hdr, 32, cudaMemcpyHostToDevice);
-    cudaMemset(s->d_result, 0, sizeof(ppmulti_result));
+    if (cudaMemcpy(s->d_header, hdr, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(s->d_result, 0, sizeof(ppmulti_result)) != cudaSuccess)
+        return 0;
 
     CUdeviceptr dhdr = (CUdeviceptr)s->d_header;
     CUdeviceptr ddag = (CUdeviceptr)s->dag.dag();
@@ -136,10 +210,11 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres, &hack_false };
     if (cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return 0;
-    cuCtxSynchronize();
 
+    // The blocking copy follows the kernel on the same default stream.
     ppmulti_result r;
-    cudaMemcpy(&r, s->d_result, sizeof(r), cudaMemcpyDeviceToHost);
+    if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
+        return 0;
     if (!r.found) return 0;
 
     // Verify whichever lane's nonce the kernel reported against the host.
@@ -165,10 +240,11 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
     const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
     CUfunction fn;
-    if (!s->jit->get(period, items, &fn)) return -1;
+    if (!s->jit.get(period, items, &fn)) return -1;
 
-    cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice);
-    cudaMemset(s->d_result, 0, sizeof(ppmulti_result));
+    if (cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(s->d_result, 0, sizeof(ppmulti_result)) != cudaSuccess)
+        return -1;
 
     const uint32_t tpb = 256;  // multiple of 16 (PROGPOW_LANES); 256 shares the
                                // 16 KB c_dag across more threads -> ~67% occ vs
@@ -184,10 +260,11 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     void* args[] = { &dhdr, &start, &ddag, &target64, &dres, &hack_false };
     if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;
-    cuCtxSynchronize();
 
+    // The blocking copy follows the kernel on the same default stream.
     ppmulti_result r;
-    cudaMemcpy(&r, s->d_result, sizeof(r), cudaMemcpyDeviceToHost);
+    if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
+        return -1;
     if (!r.found) return 0;
 
     const uint64_t nonce = start_nonce + r.nonce_lo;

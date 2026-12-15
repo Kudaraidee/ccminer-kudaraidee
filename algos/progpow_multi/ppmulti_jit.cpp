@@ -23,6 +23,7 @@
 #include "../kawpow/progpow_gen_shared.h"
 
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <vector>
 #include <nvrtc.h>
@@ -40,8 +41,10 @@ constexpr uint32_t PP_MAX_REGS = 32;
 constexpr uint32_t PP_LANES = 16;
 constexpr int PP_DAG_LOADS = 4;
 
-
-
+bool is_emberpow(const pp_params& p)
+{
+    return p.name && std::strcmp(p.name, "emberpow") == 0;
+}
 
 // Host mirror of progpow_pp::mix_rng_state (runtime register count).
 struct mix_rng_state
@@ -228,13 +231,17 @@ std::string gen_device_entry(const pp_params& p)
     s << "        fill_mix(s0, s1, lane_id, mix);\n\n";
     s << "        #pragma unroll 1\n";
     s << "        for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
-    s << "            progPowLoop(loop, mix, g_dag, c_dag, hack_false);\n\n";
+    // EmberPow always passes zero. Specialize the inlined round so the compiler
+    // can remove both conditional fences while retaining the shared launch ABI.
+    s << "            progPowLoop(loop, mix, g_dag, c_dag, "
+      << (is_emberpow(p) ? "0u" : "hack_false") << ");\n\n";
     s << "        uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
     s << "        #pragma unroll\n";
     s << "        for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
     s << "        uint32_t dt[8];\n";
-    if (zano)
+    if (zano || is_emberpow(p))
     {
+        static_assert(PP_LANES == 16, "Pairwise digest reduction requires 16 lanes");
         // Lanes 0..7 each fold their own digest with the digest from lane + 8.
         // Gather those eight words after the fold, keeping the FNV order intact.
         s << "        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, digest_lane, 8, PROGPOW_LANES);\n"
