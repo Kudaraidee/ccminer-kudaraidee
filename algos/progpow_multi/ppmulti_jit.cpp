@@ -92,12 +92,13 @@ inline std::string lane(uint32_t reg) { return "mix[" + std::to_string(reg) + "]
 
 // Period-specialized progPowLoop (one round; run 64x at runtime). RNG walk is
 // identical to progpow_pp::round() for the given register/cache/math counts.
-std::string gen_progpowloop(const pp_params& p, uint64_t period)
+std::string gen_progpowloop(const pp_params& p, uint64_t period, bool ampere)
 {
     mix_rng_state st(period, (uint32_t)p.num_regs);
     std::stringstream s;
 
-    s << "__device__ __forceinline__ void progPowLoop(const uint32_t loop,\n"
+    s << "__device__ __forceinline__ void " << (ampere ? "emberLoop86" : "progPowLoop")
+      << "(const uint32_t loop,\n"
       << "        uint32_t* mix,\n"
       << "        const dag_t* __restrict__ g_dag,\n"
       << "        const uint32_t* __restrict__ c_dag,\n"
@@ -108,7 +109,14 @@ std::string gen_progpowloop(const pp_params& p, uint64_t period)
     s << "    offset = __shfl_sync(0xFFFFFFFFu, mix[0], loop % PROGPOW_LANES, PROGPOW_LANES);\n";
     s << "    offset %= PROGPOW_DAG_ELEMENTS;\n";
     s << "    offset = offset * PROGPOW_LANES + (lane_id ^ loop) % PROGPOW_LANES;\n";
-    s << "    data_dag = g_dag[offset];\n";
+    // Stream random 16-byte DAG reads through L2 on Ampere.
+    if (ampere)
+        s << R"CUDA(    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(data_dag.s[0]), "=r"(data_dag.s[1]), "=r"(data_dag.s[2]), "=r"(data_dag.s[3])
+        : "l"(g_dag + offset) : "memory");
+)CUDA";
+    else
+        s << "    data_dag = g_dag[offset];\n";
     s << "    if (hack_false) __threadfence_block();\n";
 
     const int max_ops = p.cnt_cache > p.cnt_math ? p.cnt_cache : p.cnt_math;
@@ -173,11 +181,13 @@ std::string gen_seal(const pp_params& p, const char* indent, int off)
 
 // Warp-cooperative search entry (16 threads share a nonce). Structure follows
 // kawpow_search; the keccak seal is emitted per variant.
-std::string gen_device_entry(const pp_params& p)
+std::string gen_device_entry(const pp_params& p, bool ampere)
 {
     std::stringstream s;
-    s << "struct ppmulti_result { uint32_t found; uint32_t nonce_lo; uint32_t mix[8]; uint32_t final[8]; };\n\n";
-    s << "extern \"C\" __global__ void progpow_search(\n"
+    if (!ampere) s << "struct ppmulti_result { uint32_t found; uint32_t nonce_lo; uint32_t mix[8]; uint32_t final[8]; };\n\n";
+    // Target two 512-thread blocks (or four 256-thread blocks) per SM.
+    s << "extern \"C\" __global__ void "
+      << (ampere ? "__launch_bounds__(512, 2) ember_search86" : "progpow_search") << "(\n"
       << "    const uint32_t* __restrict__ header, uint64_t start_nonce,\n"
       << "    const dag_t* __restrict__ g_dag,\n"
       << "    uint64_t target, ppmulti_result* __restrict__ result, uint32_t hack_false)\n{\n";
@@ -202,7 +212,18 @@ std::string gen_device_entry(const pp_params& p)
         s << "};\n";
     }
 
-    if (ember)
+    if (ampere)
+    {
+        // 256 or 512 threads issue four or two copies each. Defer the wait
+        // until after Keccak, which has no dependency on the shared cache.
+        s << R"CUDA(    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x) {
+        const uint32_t dst = (uint32_t)__cvta_generic_to_shared(c_dag + i * PROGPOW_DAG_LOADS);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(g_dag + i) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+)CUDA";
+    }
+    else if (ember)
     {
         // Each thread transfers a naturally aligned 16-byte DAG entry.
         s << "    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x)\n"
@@ -217,7 +238,7 @@ std::string gen_device_entry(const pp_params& p)
           << "        for (int i = 0; i < PROGPOW_DAG_LOADS; ++i) c_dag[word + i] = load.s[i];\n"
           << "    }\n";
     }
-    s << "    __syncthreads();\n\n";
+    if (!ampere) s << "    __syncthreads();\n\n";
 
     // Initial keccak seed for this thread's own nonce.
     const bool zano = p.seal_mode == PP_SEAL_ZANO;
@@ -237,6 +258,10 @@ std::string gen_device_entry(const pp_params& p)
           << "        for (int i = 0; i < 8; ++i) state2[i] = state[i];\n";
     s << "    }\n\n";
 
+    if (ampere)
+        s << "    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
+          << "    __syncthreads();\n";
+
     // The first two FNV steps depend only on the nonce, not the lane.
     // Share their results across all 16 lanes instead of repeating them.
     if (ember)
@@ -253,7 +278,7 @@ std::string gen_device_entry(const pp_params& p)
     s << "        for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
     // EmberPow always passes zero. Specialize the inlined round so the compiler
     // can remove both conditional fences while retaining the shared launch ABI.
-    s << "            progPowLoop(loop, mix, g_dag, c_dag, "
+    s << "            " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag, "
       << (ember ? "0u" : "hack_false") << ");\n\n";
     s << "        uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
     s << "        #pragma unroll\n";
@@ -324,7 +349,7 @@ std::string gen_device_entry(const pp_params& p)
 
 } // anonymous namespace
 
-std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t num_items)
+std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t num_items, int sm_arch)
 {
     std::stringstream s;
     s << "#define PROGPOW_DAG_ELEMENTS " << num_items << "u\n";
@@ -337,8 +362,12 @@ std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t
     s << progpow_gen::device_preamble();
     s << progpow_gen::device_body();
     s << "\n// ProgPoW program (" << (p.name ? p.name : "progpow") << ") for period " << period << "\n";
-    s << gen_progpowloop(p, period);
-    s << gen_device_entry(p);
+    s << gen_progpowloop(p, period, false);
+    s << gen_device_entry(p, false);
+    if (sm_arch == 86 && is_emberpow(p)) {
+        s << gen_progpowloop(p, period, true);
+        s << gen_device_entry(p, true);
+    }
     return s.str();
 }
 
@@ -360,7 +389,14 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
         return true;
     }
 
-    const std::string src = ppmulti_progpow_source(params_, period, num_items);
+    if (sm_arch_ == 86 && is_emberpow(params_) && compile(period, num_items, fn, true))
+        return true;
+    return compile(period, num_items, fn, false);
+}
+
+bool ppmulti_jit::compile(uint64_t period, uint32_t num_items, CUfunction* fn, bool ampere)
+{
+    const std::string src = ppmulti_progpow_source(params_, period, num_items, ampere ? 86 : 0);
     ++compiles_;
     compile_ms_ = 0;
 
@@ -428,6 +464,9 @@ bool ppmulti_jit::get(uint64_t period, uint32_t num_items, CUfunction* fn)
 
     if (cached_module_)
         cuModuleUnload(cached_module_);
+    ampere_fn_ = nullptr;
+    if (ampere && cuModuleGetFunction(&ampere_fn_, mod, "ember_search86") != CUDA_SUCCESS)
+        ampere_fn_ = nullptr;
     cached_module_ = mod;
     cached_fn_ = f;
     cached_period_ = period;

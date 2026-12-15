@@ -8,6 +8,7 @@
 
 #include "emberpow_core.h"
 #include "emberpow_thermal.h"
+#include "emberpow_tuning.h"
 #include <thread>
 
 #include <cuda_runtime.h>
@@ -75,6 +76,8 @@ public:
         if (pending.valid()) collect();
     }
 
+    CUfunction ampere_fn() const { return active->ampere_fn(); }
+
     bool get(uint64_t period, uint32_t items, CUfunction* fn)
     {
         using clock = std::chrono::steady_clock;
@@ -139,6 +142,7 @@ struct core_state
     emberpow::clock::time_point next_launch{};
     ppmulti_dag dag;
     emberpow_jit jit;
+    emberpow::launch_tuning tuning;
     uint32_t* d_header = nullptr;
     ppmulti_result* d_result = nullptr;
 
@@ -198,14 +202,8 @@ extern "C" int emberpow_core_ensure(void* h, int height, int* regenerated)
     return ok ? 1 : 0;
 }
 
-extern "C" int emberpow_core_selftest(void* h, int height)
+static int test_kernel(core_state* s, int height, CUfunction fn, uint32_t threads)
 {
-    core_state* s = static_cast<core_state*>(h);
-    const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
-    const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
-    CUfunction fn;
-    if (!s->jit.get(period, items, &fn)) return 0;
-
     unsigned char hdr[32];
     for (int i = 0; i < 32; i++) hdr[i] = (unsigned char)(i * 7 + 1);
     const uint64_t start = 0x0123456789abcd00ULL;
@@ -220,24 +218,22 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     uint64_t start_nonce = start;
     uint64_t target = ~0ull;  // accept anything
     uint32_t hack_false = 0;
-    // Launch a full warp (32 = 2 lane-groups) so the __shfl_sync(0xffffffff,...)
-    // full-warp mask in the generated kernel matches the active threads.
+    // Use the actual block size for the asynchronous shared-memory copies.
     void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres, &hack_false };
-    if (cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
+    if (cuLaunchKernel(fn, 1, 1, 1, threads, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return 0;
 
     // The blocking copy follows the kernel on the same default stream.
     ppmulti_result results[EMBERPOW_MAX_SHARES];
     if (cuMemcpyDtoH(results, dres, sizeof(results)) != CUDA_SUCCESS)
         return 0;
-    // With the maximum target all 32 threads must hit. Exercise overflow
-    // handling and ensure each retained slot represents a different nonce.
+    // Every thread must hit and retained slots must be distinct.
     const auto& r = results[0];
-    if (r.found != 32) return 0;
-    uint32_t seen = 0;
-    for (const auto& hit : results) {
-        if (hit.nonce_lo >= 32 || (seen & (1u << hit.nonce_lo))) return 0;
-        seen |= 1u << hit.nonce_lo;
+    if (r.found != threads) return 0;
+    for (int i = 0; i < EMBERPOW_MAX_SHARES; ++i) {
+        if (results[i].nonce_lo >= threads) return 0;
+        for (int j = 0; j < i; ++j)
+            if (results[j].nonce_lo == results[i].nonce_lo) return 0;
     }
 
     // Verify whichever lane's nonce the kernel reported against the host.
@@ -255,6 +251,18 @@ extern "C" int emberpow_core_selftest(void* h, int height)
     return 1;
 }
 
+extern "C" int emberpow_core_selftest(void* h, int height)
+{
+    core_state* s = static_cast<core_state*>(h);
+    const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
+    const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
+    CUfunction fn;
+    if (!s->jit.get(period, items, &fn)) return 0;
+
+    s->tuning = {};
+    return test_kernel(s, height, fn, 32);
+}
+
 extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint64_t start_nonce,
     const unsigned char* target32, int height, uint32_t throughput, int duty,
     emberpow_share* shares)
@@ -265,13 +273,29 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     CUfunction fn;
     if (!s->jit.get(period, items, &fn)) return -1;
 
+    using tuning = emberpow::launch_tuning;
+    auto& tune = s->tuning;
+    const auto ampere = s->jit.ampere_fn();
+    // Never introduce padding nonces or time throttled launches.
+    const bool eligible = ampere && duty == 100 && throughput && throughput % 512 == 0;
+    if (eligible && (tune.period != period || tune.batch != throughput)) {
+        tune = {};
+        tune.period = period;
+        tune.batch = throughput;
+        if (!test_kernel(s, height, ampere, 256) || !test_kernel(s, height, ampere, 512)) {
+            tune.disabled = true;
+            std::fprintf(stderr, "EmberPow GPU %d: SM86 test failed, using baseline\n", s->thr_id);
+        }
+    }
+    const int mode = eligible && !tune.disabled ? tune.mode() : tuning::baseline;
+    if (mode != tuning::baseline) fn = ampere;
+    const uint32_t tpb = mode == tuning::ampere512 ? 512 : 256;
+
+    // Restore the real header after testing, and clear only the atomic count.
     if (cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemset(s->d_result, 0, sizeof(ppmulti_result)) != cudaSuccess)
+        cudaMemset(s->d_result, 0, sizeof(uint32_t)) != cudaSuccess)
         return -1;
 
-    const uint32_t tpb = 256;  // multiple of 16 (PROGPOW_LANES); 256 shares the
-                               // 16 KB c_dag across more threads -> ~67% occ vs
-                               // 50% at 128 (shared-mem-limited kernel)
     const uint32_t grid = (throughput + tpb - 1) / tpb;
 
     CUdeviceptr dhdr = (CUdeviceptr)s->d_header;
@@ -289,7 +313,14 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     ppmulti_result r;
     if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
         return -1;
-    s->next_launch = emberpow::next_launch(begin, emberpow::clock::now(), duty);
+    const auto end = emberpow::clock::now();
+    s->next_launch = emberpow::next_launch(begin, end, duty);
+    if (eligible && !tune.disabled && !tune.complete()) {
+        const double us = std::chrono::duration<double, std::micro>(end - begin).count();
+        if (us > 0 && tune.record(throughput / us))
+            emberpow_log_tuning(s->thr_id, period, tune.median(tuning::baseline),
+                tune.median(tuning::ampere256), tune.median(tuning::ampere512), tune.winner);
+    }
     if (!r.found) return 0;
 
     // The common empty or single-hit launch needs only one result transfer.

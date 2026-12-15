@@ -57,6 +57,15 @@ extern "C" int emberpow_dag_control(int thr_id, uint32_t done, uint32_t total, d
 	return duty;
 }
 
+extern "C" void emberpow_log_tuning(int thr_id, uint64_t period, double baseline,
+    double fast256, double fast512, int winner)
+{
+	if (!opt_quiet)
+		gpulog(LOG_INFO, thr_id, "EmberPow SM86 period %llu: baseline %.2f, async256 %.2f, async512 %.2f MH/s, selected %s",
+			(unsigned long long)period, baseline, fast256, fast512,
+			winner == 2 ? "async512" : winner == 1 ? "async256" : "baseline");
+}
+
 extern "C" void emberpow_log_jit(int thr_id, uint64_t period, const char* status,
     double compile_ms, double lookup_ms, uint64_t hits, uint64_t misses)
 {

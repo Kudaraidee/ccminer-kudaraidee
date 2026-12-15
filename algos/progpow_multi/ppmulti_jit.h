@@ -26,7 +26,7 @@ struct ppmulti_result
 // Complete, self-contained CUDA source for the ProgPoW search kernel specialized
 // to variant `p`, `period` and `num_items` (256-byte DAG elements). Entry point:
 // progpow_search.
-std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t num_items);
+std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t num_items, int sm_arch = 0);
 
 // Per-period compiled-module cache. Not thread-safe; driven from one scan thread
 // per GPU.
@@ -37,10 +37,13 @@ public:
     ~ppmulti_jit();
 
     bool get(uint64_t period, uint32_t num_items, CUfunction* fn);
+    CUfunction ampere_fn() const { return ampere_fn_; }
     double compile_ms() const { return compile_ms_; }
     int compiles() const { return compiles_; }
 
 private:
+    bool compile(uint64_t period, uint32_t num_items, CUfunction* fn, bool ampere);
+    CUfunction ampere_fn_ = nullptr;
     int sm_arch_;
     pp_params params_;
     double compile_ms_ = 0;
