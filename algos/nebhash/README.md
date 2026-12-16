@@ -108,9 +108,9 @@ ChaCha8 counters even when the second model is checked first.
 
 When a pair-based scan wins, the miner can build a triple table for the
 less dense slot in small steps between launches. It requires at least 4%
-active samples, at most 680 active samples and a 512 MiB free VRAM reserve.
+active samples, at most 632 active samples and a 512 MiB free VRAM reserve.
 For 632 active samples the extra 42,272,584 digests take about 1.26 GiB.
-Each step is followed by a mining interval of at least five times its
+Each step is followed by a mining interval of at least twice its
 duration. The table belongs to the model, not to the current header or
 target. A change to the other model does not invalidate it. Once complete,
 CPU verification and another tuning round decide whether to use `hybrid`.

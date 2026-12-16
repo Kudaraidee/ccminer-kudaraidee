@@ -104,15 +104,12 @@ struct CombinedModeTune {
 	bool sparse_ok = false;
 	bool direct_ok = false;
 	bool pairs_ok = false;
-	bool compact_ok = false;
-	bool hybrid_ok = false;
+	unsigned compact_mask = 0;
+	unsigned hybrid_threads = 0;
 	bool building = false;
-	bool hybrid_build_done = false;
 	unsigned light = 0;
 	unsigned build_steps = 0;
-	unsigned compact_selected = 1;  /* index into compact_threads */
-	unsigned compact_trials = 0;
-	unsigned build_entries_per_step = 0;
+	unsigned best_compact_threads = 0;
 	double build_seconds = 0;
 	std::chrono::steady_clock::time_point next_build = {};
 	unsigned selected = 0;
@@ -121,22 +118,23 @@ struct CombinedModeTune {
 	double rates[hybrid_mode + 1][combined_batch_samples] = {};
 	double coverage[hybrid_mode + 1] = {};
 
+	void disable_pairs() {
+		pairs_ok = building = false;
+		compact_mask = hybrid_threads = 0;
+	}
 	unsigned modes() const {
-		unsigned m = 2 + direct_ok;
-		if (pairs_ok) m += pair_shapes;
-		if (compact_ok) m += compact_shapes;
-		if (hybrid_ok) m += 1;
-		return m;
+		unsigned n = 2 + direct_ok + (pairs_ok ? pair_shapes : 0) + (hybrid_threads != 0);
+		for (unsigned i = 0; i < compact_shapes; ++i)
+			n += (compact_mask >> i) & 1u;
+		return n;
 	}
 	unsigned candidate(unsigned i) const {
-		if (!direct_ok && i >= 2) i += 1;
-		if (pairs_ok && i >= 2 && i < 2 + pair_shapes) return i;
-		if (compact_ok) {
-			if (i >= 2 + pair_shapes && i < 2 + pair_shapes + compact_shapes)
-				return i;
-			if (hybrid_ok && i == 2 + pair_shapes + compact_shapes) return i;
-		}
-		return i;
+		if (!direct_ok && i >= 2) ++i;
+		if (i < compact_mode) return i;
+		i -= compact_mode;
+		for (unsigned shape = 0; shape < compact_shapes; ++shape)
+			if ((compact_mask & (1u << shape)) && i-- == 0) return compact_mode + shape;
+		return hybrid_mode;
 	}
 	bool tuning() const { return sparse_ok && trials < modes() * (combined_batch_samples + 1); }
 };
@@ -1021,7 +1019,7 @@ static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0
 // ticket exactly at its target. Hybrid must exercise the three-draw path.
 static bool compact_selftest(neb2t_scan *a, neb2t_scan *b, const Model &m0, const Model &m1,
                              const struct work *work, unsigned light, bool hybrid,
-                             unsigned threads)
+                             unsigned threads, int thr_id)
 {
 	const uint32_t *flags[] = {neb2t_scan_flags(a), neb2t_scan_flags(b)};
 	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
@@ -1043,18 +1041,31 @@ static bool compact_selftest(neb2t_scan *a, neb2t_scan *b, const Model &m0, cons
 		++expected;
 		if (!hybrid || active[light] == 3) sample = nonce;
 	}
-	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0, evaluated = 0;
-	if (!sample || neb2t_scan_compact(a, b, header, 1, count, bound, hits, &nhits, &evaluated,
-	                                  hybrid, threads)
-	    || evaluated != expected || nhits) return false;
+	const char *name = hybrid ? "hybrid" : "compact";
+	if (!sample) {
+		gpulog(LOG_WARNING, thr_id, "nebhash %s: no qualifying CPU sample in %u nonces", name, count);
+		return false;
+	}
+	auto check = [&](uint32_t start, uint32_t length, uint32_t want_eval, uint32_t want_hits) {
+		uint32_t hits[NEB_MAX_HITS + 1] = {}, nhits = 0, evaluated = 0;
+		const int rc = neb2t_scan_compact(a, b, header, start, length, bound, hits, &nhits,
+		                                  &evaluated, hybrid, threads);
+		if (!rc && evaluated == want_eval && nhits == want_hits && (!nhits || hits[0] == start))
+			return true;
+		gpulog(LOG_WARNING, thr_id, "nebhash %s self-test: %u threads, CUDA %d, evaluated %u/%u, hits %u/%u, first %u, start %u",
+		       name, threads, rc, evaluated, want_eval, nhits, want_hits, hits[0], start);
+		return false;
+	};
+	if (!check(1, count, expected, 0)) return false;
 	write_le32(header + 76, sample);
-	if (verify_combined_ticket(m0, m1, work, header, bound)) return false;
+	if (verify_combined_ticket(m0, m1, work, header, bound)) {
+		gpulog(LOG_WARNING, thr_id, "nebhash %s: CPU reference failed at nonce %u", name, sample);
+		return false;
+	}
 	for (int pass = 0; pass < 2; ++pass) {
 		if (pass)
 			for (unsigned i = 0; i < sizeof(bound) && bound[i]-- == 0; ++i) {}
-		if (neb2t_scan_compact(a, b, header, sample, 1, bound, hits, &nhits, &evaluated,
-		                       hybrid, threads)
-		    || evaluated != 1 || nhits != !pass || (nhits && hits[0] != sample)) return false;
+		if (!check(sample, 1, 1, !pass)) return false;
 	}
 	return true;
 }
@@ -1109,8 +1120,11 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 			mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work, thr_id, &mode);
 			if (mode.pairs_ok) {
 				gpulog(LOG_INFO, thr_id, "nebhash pair table: CPU/CUDA self-test passed");
-				mode.compact_ok = compact_selftest(first_scan->h, second_scan->h, *first, *second, work, mode.light, false, mode.compact_selected ? mode.compact_selected : 256);
-				if (!mode.compact_ok)
+				for (unsigned i = 0; i < compact_shapes; ++i)
+					if (compact_selftest(first_scan->h, second_scan->h, *first, *second,
+					                     work, mode.light, false, compact_threads[i], thr_id))
+						mode.compact_mask |= 1u << i;
+				if (!mode.compact_mask)
 					gpulog(LOG_WARNING, thr_id, "nebhash compact: CPU/CUDA check unavailable, keeping pair scan");
 			}
 		}
@@ -1143,7 +1157,8 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	// A fixed native header cannot roll extranonce2 after the direct scan
 	// consumes its nonce range. Retain the original scan policy there.
 	if ((mode.direct_ok || mode.pairs_ok) && (nebwork_active() || !work->xnonce2_len)) {
-		mode.direct_ok = mode.pairs_ok = false;
+		mode.direct_ok = false;
+		mode.disable_pairs();
 		mode.batch = 0;
 	}
 	const uint32_t mode_batch = mode.direct_ok || mode.pairs_ok ? direct_batch : sparse_batch;
@@ -1152,9 +1167,9 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		mode.trials = 0;
 		mode.selected = 0;
 	}
-	// Build in bounded steps between live launches. Leave at least five times
+	// Build in bounded steps between live launches. Leave at least twice
 	// the step duration for mining, and resume a cached light model on job changes.
-	if (mode.building && mode.compact_ok && mode.pairs_ok && !mode.tuning() && !tuning &&
+	if (mode.building && mode.compact_mask && !mode.tuning() && !tuning &&
 	    mode.selected >= 3 && Clock::now() >= mode.next_build) {
 		uint32_t built = 0, total = 0;
 		const auto before = Clock::now();
@@ -1168,11 +1183,14 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 			       mode.light ? second_slot : first_slot, total / 32768.0);
 		if (status || built == total) {
 			mode.building = false;
-			mode.hybrid_ok = !status && compact_selftest(first_scan->h, second_scan->h, *first, *second, work, mode.light, true, mode.compact_selected ? mode.compact_selected : 256);
+			// Pin Hybrid to the exact shape checked here, even if Compact retunes later.
+			if (!status && compact_selftest(first_scan->h, second_scan->h, *first, *second,
+			                                work, mode.light, true, mode.best_compact_threads, thr_id))
+				mode.hybrid_threads = mode.best_compact_threads;
 			gpulog(LOG_INFO, thr_id, "nebhash hybrid slot %u: %.1f MiB, build %.2f s, %s (CUDA %d)",
 			       mode.light ? second_slot : first_slot, total / 32768.0, mode.build_seconds,
-			       mode.hybrid_ok ? "CPU/CUDA check passed" : "skipped", status);
-			if (mode.hybrid_ok) mode.trials = 0;
+			       mode.hybrid_threads ? "CPU/CUDA check passed" : "skipped", status);
+			if (mode.hybrid_threads) mode.trials = 0;
 		}
 	}
 	const bool measure_mode = shapes_ready && !tuning && mode.tuning();
@@ -1190,18 +1208,19 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	uint32_t evaluated = count;
 	const uint8_t *bound = (const uint8_t *)work->target;
 	int rc = 0;
-	if (scan_mode >= compact_mode && scan_mode < compact_mode + compact_shapes) {
+	if (scan_mode >= compact_mode) {
+		const bool hybrid = scan_mode == hybrid_mode;
+		const unsigned threads = hybrid ? mode.hybrid_threads : compact_threads[scan_mode - compact_mode];
 		rc = neb2t_scan_compact(first_scan->h, second_scan->h, header, start, count, bound,
-		                        hits, &nhits, &evaluated, false,
-		                        compact_threads[scan_mode - compact_mode]);
-	} else if (scan_mode == hybrid_mode) {
-		rc = neb2t_scan_compact(first_scan->h, second_scan->h, header, start, count, bound,
-		                        hits, &nhits, &evaluated, true,
-		                        compact_threads[mode.compact_selected]);
+		                        hits, &nhits, &evaluated, hybrid, threads);
 		if (rc) {
-			gpulog(LOG_WARNING, thr_id, "nebhash compact scan failed (CUDA %d), retrying with full scan", rc);
-			if (scan_mode == compact_mode) mode.compact_ok = false;
-			mode.hybrid_ok = false;
+			gpulog(LOG_WARNING, thr_id, "nebhash %s scan failed (%u threads, CUDA %d), retrying with full scan",
+			       hybrid ? "hybrid" : "compact", threads, rc);
+			if (!hybrid) {
+				mode.compact_mask &= ~(1u << (scan_mode - compact_mode));
+				std::fill_n(mode.rates[scan_mode], combined_batch_samples, 0.0);
+			}
+			if (threads == mode.hybrid_threads) mode.hybrid_threads = 0;
 			mode.trials = mode.selected = scan_mode = 0;
 			count = evaluated = std::min(end - start, full_batch);
 		}
@@ -1210,7 +1229,7 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		                      hits, &nhits, &evaluated, pair_threads[scan_mode - 3]);
 		if (rc) {
 			gpulog(LOG_WARNING, thr_id, "nebhash pair scan failed (CUDA %d), retrying with full scan", rc);
-			mode.pairs_ok = false;
+			mode.disable_pairs();
 			mode.trials = mode.selected = scan_mode = 0;
 			count = evaluated = std::min(end - start, full_batch);
 		}
@@ -1230,7 +1249,8 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		                                count, bound, hits, &nhits, &evaluated);
 		if (rc) {
 			gpulog(LOG_WARNING, thr_id, "nebhash combined sparse scan failed (CUDA %d), retrying with full scan", rc);
-			mode.sparse_ok = mode.direct_ok = mode.pairs_ok = false;
+			mode.sparse_ok = mode.direct_ok = false;
+			mode.disable_pairs();
 			mode.selected = scan_mode = 0;
 			count = evaluated = std::min(end - start, full_batch);
 		}
@@ -1302,21 +1322,25 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 				       mode.rates[3][1] / 1e6, mode.rates[4][1] / 1e6, mode.rates[5][1] / 1e6,
 				       100 * mode.coverage[best], pair_threads[best - 3]);
 			}
-			if (mode.compact_ok) {
-				unsigned best_compact = compact_mode;
-				for (unsigned i = compact_mode + 1; i < compact_mode + compact_shapes; ++i)
-					if (mode.rates[i][combined_batch_samples / 2] > mode.rates[best_compact][combined_batch_samples / 2] * 1.02)
+			if (mode.compact_mask) {
+				unsigned best_compact = hybrid_mode;
+				for (unsigned shape = 0; shape < compact_shapes; ++shape) {
+					if (!(mode.compact_mask & (1u << shape))) continue;
+					const unsigned i = compact_mode + shape;
+					if (best_compact == hybrid_mode ||
+					    mode.rates[i][combined_batch_samples / 2] > mode.rates[best_compact][combined_batch_samples / 2] * 1.02)
 						best_compact = i;
-				mode.compact_selected = best_compact - compact_mode;
+				}
+				mode.best_compact_threads = compact_threads[best_compact - compact_mode];
 				const double best_compact_rate = mode.rates[best_compact][combined_batch_samples / 2];
 				if (best_compact_rate > mode.rates[mode.selected][combined_batch_samples / 2] * 1.02)
 					mode.selected = best_compact;
 				gpulog(LOG_INFO, thr_id, "nebhash compact: 128 %.2f, 256 %.2f, 512 %.2f MH/s (%.2f%% evaluated), best %u threads",
 				       mode.rates[compact_mode][1] / 1e6, mode.rates[compact_mode + 1][1] / 1e6,
 				       mode.rates[compact_mode + 2][1] / 1e6, 100 * mode.coverage[best_compact],
-				       compact_threads[mode.compact_selected]);
+				       mode.best_compact_threads);
 			}
-			if (mode.hybrid_ok) {
+			if (mode.hybrid_threads) {
 				const double hybrid_rate = mode.rates[hybrid_mode][combined_batch_samples / 2];
 				if (hybrid_rate > mode.rates[mode.selected][combined_batch_samples / 2] * 1.02)
 					mode.selected = hybrid_mode;
