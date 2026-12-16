@@ -2683,6 +2683,8 @@ static void *miner_thread(void *userdata)
 	struct cgpu_info * cgpu = &thr_info[thr_id].gpu;
 	struct work work;
 	uint64_t loopcnt = 0;
+	double neb_seconds = 0;
+	uint32_t neb_hashes = 0, neb_found = 0;
 	uint32_t max_nonce;
 	uint32_t end_nonce = UINT32_MAX / opt_n_threads * (thr_id + 1) - (thr_id + 1);
 	time_t tm_rate_log = 0;
@@ -3059,6 +3061,8 @@ static void *miner_thread(void *userdata)
 		if (opt_algo == ALGO_EMBERPOW && !emberpow_duty(thr_id)) {
 			pthread_mutex_lock(&stats_lock);
 			thr_hashrates[thr_id] = 0;
+			neb_seconds = 0;
+			neb_hashes = neb_found = 0;
 			pthread_mutex_unlock(&stats_lock);
 			sleep(1);
 			continue;
@@ -3816,7 +3820,24 @@ static void *miner_thread(void *userdata)
 			}
 
 			/* store thread hashrate */
-			if (dtime > 0.0) {
+			if (opt_algo == ALGO_NEBHASH && !opt_benchmark) {
+				// Full and sparse batches have different durations and coverage.
+				// Record evaluated tickets per elapsed second, not one vote per launch.
+				if (dtime > 0 && rc >= 0) {
+					neb_seconds += dtime;
+					neb_hashes += hashes_done;
+					neb_found += rc;
+					if (neb_seconds >= 1.0) {
+						pthread_mutex_lock(&stats_lock);
+						thr_hashrates[thr_id] = neb_hashes / neb_seconds;
+						stats_remember_speed(thr_id, neb_hashes, thr_hashrates[thr_id],
+							(uint8_t)min(neb_found, 255u), work.height);
+						pthread_mutex_unlock(&stats_lock);
+						neb_seconds = 0;
+						neb_hashes = neb_found = 0;
+					}
+				}
+			} else if (dtime > 0.0) {
 				pthread_mutex_lock(&stats_lock);
 				thr_hashrates[thr_id] = hashes_done / dtime;
 				thr_hashrates[thr_id] *= rate_factor;
@@ -3847,7 +3868,8 @@ static void *miner_thread(void *userdata)
 			hashlog_remember_scan_range(&work);
 
 		/* output */
-		if (!opt_quiet && loopcnt > 1 && (time(NULL) - tm_rate_log) > opt_maxlograte) {
+		if (!opt_quiet && loopcnt > 1 && (opt_algo != ALGO_NEBHASH || thr_hashrates[thr_id] > 0) &&
+		    (time(NULL) - tm_rate_log) > opt_maxlograte) {
 			format_hashrate(thr_hashrates[thr_id], s);
 			gpulog(LOG_INFO, thr_id, "%s, %s", device_name[dev_id], s);
 			tm_rate_log = time(NULL);

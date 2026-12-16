@@ -84,6 +84,12 @@ calls and keeps the faster one; the sparse scan is used only after it has passed
 its self-test. An untrained model (including `--benchmark`) stays on the table
 scan.
 
+During pool mining, each GPU reports evaluated tickets divided by scan time
+over roughly one second. The `accepted` line uses a moving average across
+GPUs, so it can lag after model changes. Skipped nonces do not count.
+
+The GPU keeps the header and target resident and updates them independently
+so a difficulty change takes effect even when the header stays the same.
 The scan handle caches the BLAKE3 chaining value for the first 64 bytes
 of the header and recomputes it when those bytes change. Each nonce still
 uses the final 16 bytes of the header to finish the key.

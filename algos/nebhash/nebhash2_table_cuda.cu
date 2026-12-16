@@ -929,8 +929,8 @@ struct neb2t_scan {
   uint8_t *d_rows;
   size_t d_rows_bytes;
   uint32_t *d_header, *d_bound, *d_hits, *d_cv;
-  uint8_t cached_prefix[64];
-  bool prefix_ready;
+  uint8_t cached_header[80], cached_bound[32];
+  bool header_ready, bound_ready;
   TPlan *d_combined_plan;
   bool combined_plan_ready;
   int combined_threads;
@@ -1433,14 +1433,25 @@ int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights) { return build(s,
 static int upload_job(neb2t_scan *s, const uint8_t *header, const uint8_t *bound) {
   if (!s->host_table) return (int)cudaErrorInvalidValue;
   TRY(cudaSetDevice(s->device));
-  TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
-  if (!s->prefix_ready || memcmp(s->cached_prefix, header, 64) != 0) {
-    header_prefix<<<1, 1>>>(s->d_header, s->d_cv);
-    TRY(cudaGetLastError());
-    memcpy(s->cached_prefix, header, 64);
-    s->prefix_ready = true;
+  // Nonce ranges are kernel arguments. Keep the job resident across scans,
+  // but check the target independently for same-header vardiff updates.
+  if (!s->header_ready || memcmp(s->cached_header, header, 80)) {
+    const bool rebuild = !s->header_ready || memcmp(s->cached_header, header, 64);
+    s->header_ready = false;
+    TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
+    if (rebuild) {
+      header_prefix<<<1, 1>>>(s->d_header, s->d_cv);
+      TRY(cudaGetLastError());
+    }
+    memcpy(s->cached_header, header, 80);
+    s->header_ready = true;
   }
-  if (bound) TRY(cudaMemcpy(s->d_bound, bound, 32, cudaMemcpyHostToDevice));
+  if (bound && (!s->bound_ready || memcmp(s->cached_bound, bound, 32))) {
+    s->bound_ready = false;
+    TRY(cudaMemcpy(s->d_bound, bound, 32, cudaMemcpyHostToDevice));
+    memcpy(s->cached_bound, bound, 32);
+    s->bound_ready = true;
+  }
   TRY(cudaMemset(s->d_hits, 0, 4));
   return 0;
 }
