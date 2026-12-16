@@ -96,10 +96,10 @@ struct CombinedBatchTune {
 
 constexpr unsigned pair_threads[] = {128, 256, 512};
 constexpr unsigned pair_shapes = sizeof(pair_threads) / sizeof(pair_threads[0]);
-constexpr unsigned compact_mode = 3 + pair_shapes;
-constexpr unsigned hybrid_mode = compact_mode + compact_shapes;
 constexpr unsigned compact_threads[] = {128, 256, 512};
 constexpr unsigned compact_shapes = sizeof(compact_threads) / sizeof(compact_threads[0]);
+constexpr unsigned compact_mode = 3 + pair_shapes;
+constexpr unsigned hybrid_mode = compact_mode + compact_shapes;
 struct CombinedModeTune {
 	bool sparse_ok = false;
 	bool direct_ok = false;

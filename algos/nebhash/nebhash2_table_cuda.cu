@@ -545,7 +545,7 @@ __global__ void __launch_bounds__(NT) compact_pairs(
   const unsigned tid = threadIdx.x, lane = tid & 31;
   if (!tid) used = 0;
   uint32_t key[8], *left = nullptr;
-  const uint32_t offset = blockIdx.x * compact_threads + tid;
+  const uint32_t offset = blockIdx.x * NT + tid;
   if (offset < count) {
     nonce_key(header, cv, start + offset, key);
     left = pair_lookup(dense, key, counter);
