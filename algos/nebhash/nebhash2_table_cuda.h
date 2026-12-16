@@ -33,6 +33,11 @@ typedef struct {
   const char *reason;
 } neb2t_pair_info;
 int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second, neb2t_pair_info *info);
+// One bounded build step on the less dense slot. Only complete tables can scan.
+int neb2t_build_triples(neb2t_scan *first, neb2t_scan *second, uint32_t *built, uint32_t *total);
+int neb2t_scan_compact(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
+                       uint32_t start, uint32_t count, const uint8_t *bound,
+                       uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, int hybrid);
 int neb2t_scan_pairs(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
                      uint32_t start, uint32_t count, const uint8_t *bound,
                      uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, unsigned threads);

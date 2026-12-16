@@ -96,17 +96,26 @@ struct CombinedBatchTune {
 
 constexpr unsigned pair_threads[] = {128, 256, 512};
 constexpr unsigned pair_shapes = sizeof(pair_threads) / sizeof(pair_threads[0]);
+constexpr unsigned compact_mode = 3 + pair_shapes;
+constexpr unsigned hybrid_mode = compact_mode + 1;
 struct CombinedModeTune {
 	bool sparse_ok = false;
 	bool direct_ok = false;
 	bool pairs_ok = false;
+	bool compact_ok = false;
+	bool hybrid_ok = false;
+	bool building = false;
+	unsigned light = 0;
+	unsigned build_steps = 0;
+	double build_seconds = 0;
+	std::chrono::steady_clock::time_point next_build = {};
 	unsigned selected = 0;
 	uint32_t batch = 0;
 	unsigned trials = 0;
-	double rates[3 + pair_shapes][combined_batch_samples] = {};
-	double coverage[3 + pair_shapes] = {};
+	double rates[hybrid_mode + 1][combined_batch_samples] = {};
+	double coverage[hybrid_mode + 1] = {};
 
-	unsigned modes() const { return 2 + direct_ok + (pairs_ok ? pair_shapes : 0); }
+	unsigned modes() const { return 2 + direct_ok + (pairs_ok ? pair_shapes + compact_ok + hybrid_ok : 0); }
 	unsigned candidate(unsigned i) const { return i >= 2 && !direct_ok ? i + 1 : i; }
 	bool tuning() const { return sparse_ok && trials < modes() * (combined_batch_samples + 1); }
 };
@@ -919,7 +928,7 @@ static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
 // Check real two-draw tickets, including the inclusive target boundary, before
 // considering a pair table. A single-model digest cannot be added after clipping.
 static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0,
-                          const Model &m1, const struct work *work, int thr_id)
+                          const Model &m1, const struct work *work, int thr_id, CombinedModeTune *mode = nullptr)
 {
 	const uint32_t *flags[] = {neb2t_scan_flags(first), neb2t_scan_flags(second)};
 	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
@@ -954,6 +963,12 @@ static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0
 		gpulog(LOG_INFO, thr_id, "nebhash pair table skipped: %s (status %d)", info.reason, status);
 		return false;
 	}
+	if (mode) {
+		mode->light = (uint64_t)info.active[1] * sizes[0] > (uint64_t)info.active[0] * sizes[1] ? 0 : 1;
+		const unsigned n = info.active[mode->light];
+		// For very sparse models a third draw is too rare to amortize the build.
+		mode->building = n <= 680 && (uint64_t)n * 25 >= sizes[mode->light];
+	}
 	for (unsigned kind = 0; kind < 4; ++kind) {
 		const uint32_t nonce = samples[kind];
 		if (!nonce) continue;
@@ -977,6 +992,45 @@ static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0
 				}
 			}
 		}
+	}
+	return true;
+}
+
+// Compare a partial block against a CPU selection and verify one qualifying
+// ticket exactly at its target. Hybrid must exercise the three-draw path.
+static bool compact_selftest(neb2t_scan *a, neb2t_scan *b, const Model &m0, const Model &m1,
+                             const struct work *work, unsigned light, bool hybrid)
+{
+	const uint32_t *flags[] = {neb2t_scan_flags(a), neb2t_scan_flags(b)};
+	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
+	uint8_t header[80], key[32], stream[128], bound[32] = {};
+	memcpy(header, work->neb_header, sizeof(header));
+	constexpr uint32_t count = 1025;
+	uint32_t sample = 0, expected = 0;
+	for (uint32_t nonce = 1; nonce <= count; ++nonce) {
+		write_le32(header + 76, nonce);
+		blake3_hash(header, 80, NULL, key);
+		chacha8_stream(key, stream, sizeof(stream));
+		unsigned active[2] = {};
+		for (unsigned i = 0; i < 2; ++i)
+			for (int j = 0; j < NEB_NB; ++j) {
+				const uint32_t id = ((uint64_t)le32dec(stream + 64 * i + 4 * j) * sizes[i]) >> 32;
+				active[i] += (flags[i][id >> 5] >> (id & 31)) & 1u;
+			}
+		if (active[1 - light] > 2 || active[light] > (hybrid ? 3u : 2u)) continue;
+		++expected;
+		if (!hybrid || active[light] == 3) sample = nonce;
+	}
+	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0, evaluated = 0;
+	if (!sample || neb2t_scan_compact(a, b, header, 1, count, bound, hits, &nhits, &evaluated, hybrid)
+	    || evaluated != expected || nhits) return false;
+	write_le32(header + 76, sample);
+	if (verify_combined_ticket(m0, m1, work, header, bound)) return false;
+	for (int pass = 0; pass < 2; ++pass) {
+		if (pass)
+			for (unsigned i = 0; i < sizeof(bound) && bound[i]-- == 0; ++i) {}
+		if (neb2t_scan_compact(a, b, header, sample, 1, bound, hits, &nhits, &evaluated, hybrid)
+		    || evaluated != 1 || nhits != !pass || (nhits && hits[0] != sample)) return false;
 	}
 	return true;
 }
@@ -1027,9 +1081,14 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: sparse self-test %s",
 		       first_slot, second_slot, first_scan->combined_mode.sparse_ok ? "passed" : "unavailable, using full scan");
 		if (first_scan->combined_mode.sparse_ok && !nebwork_active() && work->xnonce2_len) {
-			first_scan->combined_mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work, thr_id);
-			if (first_scan->combined_mode.pairs_ok)
+			auto &mode = first_scan->combined_mode;
+			mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work, thr_id, &mode);
+			if (mode.pairs_ok) {
 				gpulog(LOG_INFO, thr_id, "nebhash pair table: CPU/CUDA self-test passed");
+				mode.compact_ok = compact_selftest(first_scan->h, second_scan->h, *first, *second, work, mode.light, false);
+				if (!mode.compact_ok)
+					gpulog(LOG_WARNING, thr_id, "nebhash compact: CPU/CUDA check unavailable, keeping pair scan");
+			}
 		}
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
 	}
@@ -1050,6 +1109,7 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	const unsigned candidate = tuning ? (preferred + batch.trials) % eligible : preferred;
 	const uint32_t full_batch = shapes_ready ? combined_batches[candidate] : window;
 	CombinedModeTune &mode = first_scan->combined_mode;
+	using Clock = std::chrono::steady_clock;
 	uint32_t sparse_batch = combined_sparse_cap;
 	while (sparse_batch > combined_batches[0] && sparse_batch > work->targetdiff / 8.0)
 		sparse_batch /= 2;
@@ -1068,6 +1128,29 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		mode.trials = 0;
 		mode.selected = 0;
 	}
+	// Build in bounded steps between live launches. Leave at least five times
+	// the step duration for mining, and resume a cached light model on job changes.
+	if (mode.building && mode.compact_ok && mode.pairs_ok && !mode.tuning() && !tuning &&
+	    mode.selected >= 3 && Clock::now() >= mode.next_build) {
+		uint32_t built = 0, total = 0;
+		const auto before = Clock::now();
+		const int status = neb2t_build_triples(first_scan->h, second_scan->h, &built, &total);
+		const auto elapsed = Clock::now() - before;
+		mode.build_seconds += std::chrono::duration<double>(elapsed).count();
+		mode.next_build = Clock::now() + elapsed * 5;
+		++mode.build_steps;
+		if (!status && mode.build_steps == 1 && built < total)
+			gpulog(LOG_INFO, thr_id, "nebhash hybrid slot %u: building %.1f MiB in steps while mining",
+			       mode.light ? second_slot : first_slot, total / 32768.0);
+		if (status || built == total) {
+			mode.building = false;
+			mode.hybrid_ok = !status && compact_selftest(first_scan->h, second_scan->h, *first, *second, work, mode.light, true);
+			gpulog(LOG_INFO, thr_id, "nebhash hybrid slot %u: %.1f MiB, build %.2f s, %s (CUDA %d)",
+			       mode.light ? second_slot : first_slot, total / 32768.0, mode.build_seconds,
+			       mode.hybrid_ok ? "CPU/CUDA check passed" : "skipped", status);
+			if (mode.hybrid_ok) mode.trials = 0;
+		}
+	}
 	const bool measure_mode = shapes_ready && !tuning && mode.tuning();
 	// Rotate each round so every eligible mode gets one warmup and three samples.
 	const unsigned trial = mode.candidate((mode.trials + mode.trials / mode.modes()) % mode.modes());
@@ -1075,7 +1158,6 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	const uint32_t requested = scan_mode >= 2 ? direct_batch : scan_mode == 1 ? sparse_batch : full_batch;
 	uint32_t count = std::min(end - start, requested);
 	const bool timed = (tuning || measure_mode) && count == requested;
-	using Clock = std::chrono::steady_clock;
 	const auto begin = timed ? Clock::now() : Clock::time_point{};
 
 	uint32_t hits[NEB_MAX_HITS + 1], nhits = 0;
@@ -1084,7 +1166,17 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	uint32_t evaluated = count;
 	const uint8_t *bound = (const uint8_t *)work->target;
 	int rc = 0;
-	if (scan_mode >= 3) {
+	if (scan_mode >= compact_mode) {
+		rc = neb2t_scan_compact(first_scan->h, second_scan->h, header, start, count, bound,
+		                        hits, &nhits, &evaluated, scan_mode == hybrid_mode);
+		if (rc) {
+			gpulog(LOG_WARNING, thr_id, "nebhash compact scan failed (CUDA %d), retrying with full scan", rc);
+			if (scan_mode == compact_mode) mode.compact_ok = false;
+			mode.hybrid_ok = false;
+			mode.trials = mode.selected = scan_mode = 0;
+			count = evaluated = std::min(end - start, full_batch);
+		}
+	} else if (scan_mode >= 3) {
 		rc = neb2t_scan_pairs(first_scan->h, second_scan->h, header, start, count, bound,
 		                      hits, &nhits, &evaluated, pair_threads[scan_mode - 3]);
 		if (rc) {
@@ -1181,8 +1273,18 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 				       mode.rates[3][1] / 1e6, mode.rates[4][1] / 1e6, mode.rates[5][1] / 1e6,
 				       100 * mode.coverage[best], pair_threads[best - 3]);
 			}
+			if (mode.pairs_ok && mode.compact_ok) {
+				for (unsigned i = compact_mode; i <= compact_mode + mode.hybrid_ok; ++i) {
+					const double rate = mode.rates[i][combined_batch_samples / 2];
+					if (rate > mode.rates[mode.selected][combined_batch_samples / 2] * 1.02)
+						mode.selected = i;
+					gpulog(LOG_INFO, thr_id, "nebhash %s: %.2f MH/s (%.2f%% evaluated)",
+					       i == hybrid_mode ? "hybrid" : "compact", rate / 1e6, 100 * mode.coverage[i]);
+				}
+			}
 			gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: full %.2f MH/s, sparse %.2f MH/s (%.2f%% evaluated), using %s scan",
 			       first_slot, second_slot, full_rate / 1e6, sparse_rate / 1e6, 100 * mode.coverage[1],
+			       mode.selected == hybrid_mode ? "hybrid" : mode.selected == compact_mode ? "compact" :
 			       mode.selected >= 3 ? "pairs" : mode.selected == 2 ? "direct" : mode.selected == 1 ? "sparse" : "full");
 		}
 	}

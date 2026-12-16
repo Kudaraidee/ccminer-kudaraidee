@@ -100,6 +100,23 @@ bytes plus index storage for each model with `A` active samples. If the two
 tables exceed 512 MiB together or leave less than 128 MiB free, tuning proceeds
 without pairs. Table generation can add latency on model changes.
 
+**Compact and hybrid scans.** Compact collects the survivors of the denser
+model in shared memory within each 256-thread block. Only packed warps run
+the second model. Hybrid also accepts three active draws on the less dense
+model, including duplicate samples. It keeps the original model order and
+ChaCha8 counters even when the second model is checked first.
+
+When a pair-based scan wins, the miner can build a triple table for the
+less dense slot in small steps between launches. It requires at least 4%
+active samples, at most 680 active samples and a 512 MiB free VRAM reserve.
+For 632 active samples the extra 42,272,584 digests take about 1.26 GiB.
+Each step is followed by a mining interval of at least five times its
+duration. The table belongs to the model, not to the current header or
+target. A change to the other model does not invalidate it. Once complete,
+CPU verification and another tuning round decide whether to use `hybrid`.
+The timing lines count evaluated tickets only; compare sustained rates
+across several model changes to include the cost of building tables.
+
 During pool mining, each GPU reports evaluated tickets divided by scan time
 over roughly one second. The `accepted` line uses a moving average across
 GPUs, so it can lag after model changes. Skipped nonces do not count.
