@@ -43,6 +43,7 @@ static __device__ void chacha8_block(const uint32_t key[8], uint32_t out[16], ui
   for (int i = 0; i < 8; i++) s[4 + i] = key[i];
   s[12] = counter; s[13] = 0; s[14] = 0; s[15] = 0;
   for (int i = 0; i < 16; i++) x[i] = s[i];
+#pragma unroll
   for (int r = 0; r < 4; r++) {
     QR(0, 4, 8, 12) QR(1, 5, 9, 13) QR(2, 6, 10, 14) QR(3, 7, 11, 15)
     QR(0, 5, 10, 15) QR(1, 6, 11, 12) QR(2, 7, 8, 13) QR(3, 4, 9, 14)
@@ -83,10 +84,47 @@ __device__ __forceinline__ uint32_t warp_sum(uint32_t v)
 #endif
 }
 
-__global__ void header_prefix(const uint32_t *header, uint32_t *cv) {
-  uint32_t first[16];
-  for (int i = 0; i < 16; i++) first[i] = header[i];
-  blake3_compress(blake3_iv(), first, 0, 64, BLAKE3_CHUNK_START, cv);
+__global__ void header_prefix(const uint32_t *header, uint32_t *cv, bool rebuild) {
+  if (rebuild) {
+    uint32_t first[16];
+    for (int i = 0; i < 16; i++) first[i] = header[i];
+    blake3_compress(blake3_iv(), first, 0, 64, BLAKE3_CHUNK_START, cv);
+  }
+  // Only column 1 of round zero depends on the nonce (message word 3).
+  uint32_t s[16] = {};
+  for (int i = 0; i < 8; ++i) s[i] = cv[i];
+  for (int i = 0; i < 4; ++i) s[8 + i] = blake3_iv()[i];
+  s[14] = 16;
+  s[15] = BLAKE3_CHUNK_END | BLAKE3_ROOT;
+  blake3_g(s, 0, 4, 8, 12, header[16], header[17]);
+  blake3_g(s, 2, 6, 10, 14, 0, 0);
+  blake3_g(s, 3, 7, 11, 15, 0, 0);
+  for (int i = 0; i < 16; ++i) cv[8 + i] = s[i];
+}
+
+static __device__ __forceinline__ void nonce_key(const uint32_t *header, const uint32_t *cv,
+                                                 uint32_t nonce, uint32_t *key) {
+  uint32_t m[16] = {__ldg(header + 16), __ldg(header + 17), __ldg(header + 18), nonce};
+  uint32_t s[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) s[i] = __ldg(cv + 8 + i);
+  blake3_g(s, 1, 5, 9, 13, m[2], nonce);
+  blake3_g(s, 0, 5, 10, 15, 0, 0);
+  blake3_g(s, 1, 6, 11, 12, 0, 0);
+  blake3_g(s, 2, 7, 8, 13, 0, 0);
+  blake3_g(s, 3, 4, 9, 14, 0, 0);
+  const int perm[16] = {2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8};
+#pragma unroll
+  for (int r = 1; r < 7; ++r) {
+    uint32_t tmp[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tmp[i] = m[perm[i]];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) m[i] = tmp[i];
+    blake3_round(s, m);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) key[i] = s[i] ^ s[i + 8];
 }
 
 // One linear layer of an attempt (NT = threads per block). With FIXED (cin % 8 == 0; NT % 8 == 0), every entry f = o * cin + q of
@@ -240,6 +278,28 @@ struct CombinedDraws {
   uint32_t offset, few_mask, key[8], indices[NEB_NB];
 };
 
+// Rows are indexed by the unordered pair of active ranks, including repeats.
+// Fill unused draws with a known zero-gradient sample, then run the normal
+// table kernel so clipping happens AFTER adding the two gradients.
+static __host__ __device__ inline uint32_t triangle(uint32_t x) { return x * (x + 1) / 2; }
+
+__global__ void pair_draws(CombinedDraws *queue, const uint32_t *active, uint32_t zero,
+                           uint32_t start, uint32_t count) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const uint32_t p = start + i;
+  uint32_t high = (uint32_t)((sqrtf(8.f * p + 1.f) - 1.f) * 0.5f);
+  if (triangle(high) > p) --high;
+  if (triangle(high + 1) <= p) ++high;
+  CombinedDraws &q = queue[i];
+  q.offset = p;
+  q.few_mask = 3;
+  for (int j = 0; j < 8; ++j) q.key[j] = 0;
+  q.indices[0] = active[high];
+  q.indices[1] = active[p - triangle(high)];
+  for (int j = 2; j < NEB_NB; ++j) q.indices[j] = zero;
+}
+
 constexpr uint32_t sparse_chunk = 1u << 16;
 struct SparseDraws {
   uint16_t offset, few_mask;  // Chunk-relative nonce and mask of the 16 draws.
@@ -371,11 +431,7 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
   uint32_t mask0 = 0, mask1 = 0;
   int active0 = 0, active1 = 0;
   if (offset < count) {
-    uint32_t tail[16] = {__ldg(header + 16), __ldg(header + 17), __ldg(header + 18), start + offset};
-    uint32_t prefix[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) prefix[i] = __ldg(cv + i);
-    blake3_compress(prefix, tail, 0, 16, BLAKE3_CHUNK_END | BLAKE3_ROOT, key);
+    nonce_key(header, cv, start + offset, key);
     mask0 = sparse_draws<0>(key, flags0, n0, sample0, indices0);
     mask1 = sparse_draws<1>(key, flags1, n1, sample1, indices1);
     active0 = __popc(mask0);
@@ -410,6 +466,50 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
     out.other_sample = walk0 ? sample1 : sample0;
     out.few_mask = walk0 ? (active0 <= 4 ? mask0 : 0u) : (active1 <= 4 ? mask1 : 0u);
   }
+}
+
+struct PairModel {
+  const uint32_t *flags, *rank;
+  uint32_t *single, *pairs;
+  uint32_t n;
+};
+
+static __device__ __forceinline__ uint32_t *pair_lookup(PairModel m, const uint32_t *key, unsigned counter) {
+  uint32_t words[16], a = m.n, b = m.n, count = 0;
+  chacha8_block(key, words, counter);
+#pragma unroll
+  for (int i = 0; i < NEB_NB; ++i) {
+    const uint32_t id = __umulhi(words[i], m.n);
+    const unsigned hit = (__ldg(m.flags + (id >> 5)) >> (id & 31)) & 1u;
+    b = hit ? a : b;
+    a = hit ? id : a;
+    count += hit;
+  }
+  if (count > 2) return nullptr;
+  if (count < 2) return m.single + 8 * a;
+  const uint32_t x = __ldg(m.rank + a), y = __ldg(m.rank + b);
+  return m.pairs + 8 * (triangle(max(x,y)) + min(x,y));
+}
+
+__global__ void __launch_bounds__(512) combined_pairs(
+    PairModel dense, PairModel other, unsigned counter, const uint32_t *header,
+    const uint32_t *cv, uint32_t start, uint32_t count, const uint32_t *bound,
+    uint32_t *hits, uint32_t max_hits, uint32_t *evaluated) {
+  const uint32_t offset = blockIdx.x * blockDim.x + threadIdx.x;
+  uint32_t key[8], *left = nullptr, *right = nullptr;
+  if (offset < count) {
+    nonce_key(header, cv, start + offset, key);
+    // Reject the denser model first, but keep counters and digest order fixed.
+    left = pair_lookup(dense, key, counter);
+    if (left) right = pair_lookup(other, key, counter ^ 1u);
+  }
+  const uint32_t mask = __ballot_sync(0xffffffffu, right != nullptr);
+  if (!(threadIdx.x & 31) && mask) atomicAdd(evaluated, __popc(mask));
+  if (!right) return;
+  uint32_t digest[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) digest[i] = __ldg((counter ? left : right) + i);
+  finish_table_ticket<2>(digest, key, bound, hits, max_hits, start + offset, 0, counter ? right : left);
 }
 
 // Swap one bit of the sample and channel indices within each 16-lane group.
@@ -954,6 +1054,8 @@ struct neb2t_scan {
   SparseDraws *d_sparse_queue;
   uint32_t sparse_capacity;
   uint32_t *d_sparse_counts;
+  uint32_t *d_pairs;
+  bool pairs_ready;
 };
 
 #define TRY(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) return (int)e_; } while (0)
@@ -1261,6 +1363,11 @@ static int build(neb2t_scan *s, const int8_t *weights) {
   if (!s->d_dig) TRY(cudaMalloc(&s->d_dig, table.dig.size() * sizeof(uint32_t)));
   // Reuse the GPU buffers where possible. A failed upload leaves the handle unavailable until a retry succeeds.
   s->host_table.reset();
+  s->pairs_ready = false;
+  if (s->d_pairs) {
+    TRY(cudaFree(s->d_pairs));
+    s->d_pairs = nullptr;
+  }
   if (table.rows.size() != s->d_rows_bytes) {
     TRY(cudaFree(s->d_rows));
     s->d_rows = nullptr;
@@ -1423,7 +1530,7 @@ int neb2t_scan_open(int device, int arch, const uint8_t *values, const uint8_t *
   if (e == cudaSuccess && s->sm6x) e = cudaEventCreate(&s->ev[0]);
   if (e == cudaSuccess && s->sm6x) e = cudaEventCreate(&s->ev[1]);
   if (e == cudaSuccess) e = cudaMalloc(&s->d_header, 80);
-  if (e == cudaSuccess) e = cudaMalloc(&s->d_cv, 32);
+  if (e == cudaSuccess) e = cudaMalloc(&s->d_cv, 24 * sizeof(uint32_t));
   if (e == cudaSuccess) e = cudaMalloc(&s->d_bound, 32);
   if (e == cudaSuccess) e = cudaMalloc(&s->d_hits, ((size_t)max_hits + 1) * 4);
   if (e == cudaSuccess) e = cudaMalloc(&s->d_eval, 4);
@@ -1449,10 +1556,8 @@ static int upload_job(neb2t_scan *s, const uint8_t *header, const uint8_t *bound
     const bool rebuild = !s->header_ready || memcmp(s->cached_header, header, 64);
     s->header_ready = false;
     TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
-    if (rebuild) {
-      header_prefix<<<1, 1>>>(s->d_header, s->d_cv);
-      TRY(cudaGetLastError());
-    }
+    header_prefix<<<1, 1>>>(s->d_header, s->d_cv, rebuild);
+    TRY(cudaGetLastError());
     memcpy(s->cached_header, header, 80);
     s->header_ready = true;
   }
@@ -1590,6 +1695,86 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
   return copy_scan_hits(second, hits, nhits);
 }
 
+static int prepare_pairs(neb2t_scan *s) {
+  if (s->pairs_ready) return 0;
+  const uint32_t total = triangle(s->nactive);
+  const size_t bytes = (size_t)total * 32 + ((size_t)s->n + s->nactive) * sizeof(uint32_t);
+  size_t avail, capacity;
+  TRY(cudaMemGetInfo(&avail, &capacity));
+  if (avail < bytes + (size_t)s->capacity * sizeof(CombinedDraws) + (128u << 20))
+    return (int)cudaErrorMemoryAllocation;
+  if (!s->d_combined_queue)
+    TRY(cudaMalloc(&s->d_combined_queue, (size_t)s->capacity * sizeof(CombinedDraws)));
+  if (!s->d_pairs) TRY(cudaMalloc(&s->d_pairs, bytes));
+  std::vector<uint32_t> mapping((size_t)s->n + s->nactive);
+  uint32_t zero = s->n, rank = 0;
+  const auto &flags = s->host_table->table->flags;
+  for (uint32_t i = 0; i < s->n; ++i) {
+    if ((flags[i >> 5] >> (i & 31)) & 1u) {
+      mapping[i] = rank;
+      mapping[s->n + rank++] = i;
+    } else zero = i;
+  }
+  if (zero == s->n || rank != s->nactive) return (int)cudaErrorInvalidValue;
+  uint32_t *ranks = s->d_pairs + total * 8;
+  TRY(cudaMemcpy(ranks, mapping.data(), mapping.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  for (uint32_t start = 0; start < total;) {
+    const uint32_t count = std::min(total - start, s->capacity);
+    pair_draws<<<(count + 127) / 128, 128>>>(s->d_combined_queue, ranks + s->n, zero, start, count);
+    TRY(cudaGetLastError());
+    table_kernel<THREADS, 1><<<count, THREADS, s->plan.shared_words * sizeof(int32_t)>>>(
+        s->d_rows, s->n, nullptr, 0, nullptr, nullptr, 0, nullptr, s->d_pairs,
+        s->d_combined_plan, nullptr, nullptr, s->d_combined_queue);
+    TRY(cudaGetLastError());
+    start += count;
+  }
+  s->pairs_ready = true;
+  return 0;
+}
+
+int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second) {
+  // Cap the quadratic table at ~157 MiB per model and skip all-active models.
+  for (auto s : {first, second})
+    if (!s->host_table || s->device != first->device || s->nactive >= s->n || s->nactive > 3200)
+      return (int)cudaErrorInvalidValue;
+  TRY(cudaSetDevice(first->device));
+  TRY(upload_combined_plans(first, second));
+  const bool had_first = first->pairs_ready, had_second = second->pairs_ready;
+  int rc = prepare_pairs(first);
+  if (!rc) rc = prepare_pairs(second);
+  if (rc) {
+    for (auto s : {first, second}) {
+      if (s == first ? had_first : had_second) continue;
+      cudaFree(s->d_pairs);
+      s->d_pairs = nullptr;
+      s->pairs_ready = false;
+    }
+    cudaGetLastError();
+  }
+  return rc;
+}
+
+int neb2t_scan_pairs(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
+                     uint32_t start, uint32_t count, const uint8_t *bound,
+                     uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, unsigned threads) {
+  if (!first->pairs_ready || !second->pairs_ready || !count ||
+      (threads != 128 && threads != 256 && threads != 512)) return (int)cudaErrorInvalidValue;
+  const int st = upload_job(second, header, bound);
+  if (st) return st;
+  PairModel models[2];
+  unsigned i = 0;
+  for (auto s : {first, second})
+    models[i++] = {s->d_flags, s->d_pairs + triangle(s->nactive) * 8, s->d_dig, s->d_pairs, s->n};
+  const unsigned dense = (uint64_t)second->nactive * first->n > (uint64_t)first->nactive * second->n;
+  TRY(cudaMemset(second->d_eval, 0, sizeof(uint32_t)));
+  combined_pairs<<<1 + (count - 1) / threads, threads>>>(models[dense], models[1 - dense], dense,
+      second->d_header, second->d_cv, start, count, second->d_bound, second->d_hits,
+      second->max_hits, second->d_eval);
+  TRY(cudaGetLastError());
+  TRY(cudaMemcpy(evaluated, second->d_eval, sizeof(*evaluated), cudaMemcpyDeviceToHost));
+  return copy_scan_hits(second, hits, nhits);
+}
+
 // When both draws have precomputed digests, skip queue writes, queue readback
 // and both table kernels. Only completed tickets contribute to d_eval.
 int neb2t_scan_combined_direct(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
@@ -1703,6 +1888,7 @@ void neb2t_scan_close(neb2t_scan *s) {
   cudaFree(s->d_combined_digests);
   cudaFree(s->d_combined_keys);
   cudaFree(s->d_combined_queue);
+  cudaFree(s->d_pairs);
   cudaFree(s->d_combined_queued);
   cudaFree(s->d_sparse_queue);
   cudaFree(s->d_sparse_counts);

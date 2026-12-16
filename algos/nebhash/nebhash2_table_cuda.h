@@ -26,6 +26,11 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
 // Evaluates both models in slot order and compares the combined ticket.
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                         uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits);
+// Optional model-local unordered pair tables, including repeated draws.
+int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second);
+int neb2t_scan_pairs(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
+                     uint32_t start, uint32_t count, const uint8_t *bound,
+                     uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, unsigned threads);
 // Direct requires at most one active draw in EACH model; sparse requires
 // that condition in at least one model and walks the other as needed.
 // Only complete tickets count toward *evaluated.

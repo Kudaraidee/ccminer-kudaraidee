@@ -94,16 +94,20 @@ struct CombinedBatchTune {
 	}
 };
 
+constexpr unsigned pair_threads[] = {128, 256, 512};
+constexpr unsigned pair_shapes = sizeof(pair_threads) / sizeof(pair_threads[0]);
 struct CombinedModeTune {
 	bool sparse_ok = false;
 	bool direct_ok = false;
+	bool pairs_ok = false;
 	unsigned selected = 0;
 	uint32_t batch = 0;
 	unsigned trials = 0;
-	double rates[3][combined_batch_samples] = {};
-	double coverage[3] = {};
+	double rates[3 + pair_shapes][combined_batch_samples] = {};
+	double coverage[3 + pair_shapes] = {};
 
-	unsigned modes() const { return direct_ok ? 3 : 2; }
+	unsigned modes() const { return 2 + direct_ok + (pairs_ok ? pair_shapes : 0); }
+	unsigned candidate(unsigned i) const { return i >= 2 && !direct_ok ? i + 1 : i; }
 	bool tuning() const { return sparse_ok && trials < modes() * (combined_batch_samples + 1); }
 };
 
@@ -912,6 +916,54 @@ static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
 	return true;
 }
 
+// Check real two-draw tickets, including the inclusive target boundary, before
+// considering a pair table. A single-model digest cannot be added after clipping.
+static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0,
+                          const Model &m1, const struct work *work)
+{
+	const uint32_t *flags[] = {neb2t_scan_flags(first), neb2t_scan_flags(second)};
+	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
+	uint8_t header[80], key[32], stream[128];
+	memcpy(header, work->neb_header, sizeof(header));
+	uint32_t samples[4] = {};
+	for (uint32_t nonce = 1; nonce <= 2048; ++nonce) {
+		write_le32(header + 76, nonce);
+		blake3_hash(header, 80, NULL, key);
+		chacha8_stream(key, stream, sizeof(stream));
+		unsigned active[2] = {};
+		for (unsigned i = 0; i < 2; ++i)
+			for (int j = 0; j < NEB_NB; ++j) {
+				const uint32_t id = ((uint64_t)le32dec(stream + 64 * i + 4 * j) * sizes[i]) >> 32;
+				active[i] += (flags[i][id >> 5] >> (id & 31)) & 1u;
+			}
+		if (active[0] > 2 || active[1] > 2) samples[0] = nonce;
+		else if (active[0] == 2 || active[1] == 2)
+			samples[(active[0] == 2) + 2 * (active[1] == 2)] = nonce;
+		if (samples[0] && samples[1] && samples[2] && samples[3]) break;
+	}
+	if ((!samples[1] && !samples[2] && !samples[3]) || neb2t_prepare_pairs(first, second))
+		return false;
+	for (unsigned kind = 0; kind < 4; ++kind) {
+		const uint32_t nonce = samples[kind];
+		if (!nonce) continue;
+		uint8_t bound[32];
+		write_le32(header + 76, nonce);
+		if (!kind) memset(bound, 0xff, sizeof(bound));
+		else if (verify_combined_ticket(m0, m1, work, header, bound)) return false;
+		for (int pass = 0; pass < (kind ? 2 : 1); ++pass) {
+			if (pass)
+				for (unsigned i = 0; i < sizeof(bound) && bound[i]-- == 0; ++i) {}
+			for (unsigned threads : pair_threads) {
+				uint32_t hits[NEB_MAX_HITS + 1], nhits = 0, evaluated = 0;
+				if (neb2t_scan_pairs(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated, threads) ||
+				    evaluated != (kind != 0) || nhits != (kind && !pass) || (nhits && hits[0] != nonce))
+					return false;
+			}
+		}
+	}
+	return true;
+}
+
 /* Nonces per table-scan call: about targetdiff / 8 (an expected 1/8 share per
  * call), clamped to [NEB_SCAN_MIN, NEB_SCAN_CAP]. */
 static uint32_t table_window(const struct work *work)
@@ -957,6 +1009,11 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 			                         first_scan->combined_mode.direct_ok);
 		gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: sparse self-test %s",
 		       first_slot, second_slot, first_scan->combined_mode.sparse_ok ? "passed" : "unavailable, using full scan");
+		if (first_scan->combined_mode.sparse_ok && !nebwork_active() && work->xnonce2_len) {
+			first_scan->combined_mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work);
+			gpulog(LOG_INFO, thr_id, "nebhash pair table: %s",
+			       first_scan->combined_mode.pairs_ok ? "CPU/CUDA self-test passed" : "unavailable, skipping");
+		}
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
 	}
 
@@ -984,11 +1041,11 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		direct_batch /= 2;
 	// A fixed native header cannot roll extranonce2 after the direct scan
 	// consumes its nonce range. Retain the original scan policy there.
-	if (mode.direct_ok && (nebwork_active() || !work->xnonce2_len)) {
-		mode.direct_ok = false;
+	if ((mode.direct_ok || mode.pairs_ok) && (nebwork_active() || !work->xnonce2_len)) {
+		mode.direct_ok = mode.pairs_ok = false;
 		mode.batch = 0;
 	}
-	const uint32_t mode_batch = mode.direct_ok ? direct_batch : sparse_batch;
+	const uint32_t mode_batch = mode.direct_ok || mode.pairs_ok ? direct_batch : sparse_batch;
 	if (mode.batch != mode_batch) {
 		mode.batch = mode_batch;
 		mode.trials = 0;
@@ -996,9 +1053,9 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	}
 	const bool measure_mode = shapes_ready && !tuning && mode.tuning();
 	// Rotate each round so every eligible mode gets one warmup and three samples.
-	const unsigned trial = (mode.trials + mode.trials / mode.modes()) % mode.modes();
+	const unsigned trial = mode.candidate((mode.trials + mode.trials / mode.modes()) % mode.modes());
 	unsigned scan_mode = measure_mode ? trial : (shapes_ready && !tuning ? mode.selected : 0);
-	const uint32_t requested = scan_mode == 2 ? direct_batch : scan_mode == 1 ? sparse_batch : full_batch;
+	const uint32_t requested = scan_mode >= 2 ? direct_batch : scan_mode == 1 ? sparse_batch : full_batch;
 	uint32_t count = std::min(end - start, requested);
 	const bool timed = (tuning || measure_mode) && count == requested;
 	using Clock = std::chrono::steady_clock;
@@ -1010,6 +1067,16 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	uint32_t evaluated = count;
 	const uint8_t *bound = (const uint8_t *)work->target;
 	int rc = 0;
+	if (scan_mode >= 3) {
+		rc = neb2t_scan_pairs(first_scan->h, second_scan->h, header, start, count, bound,
+		                      hits, &nhits, &evaluated, pair_threads[scan_mode - 3]);
+		if (rc) {
+			gpulog(LOG_WARNING, thr_id, "nebhash pair scan failed (CUDA %d), retrying with full scan", rc);
+			mode.pairs_ok = false;
+			mode.trials = mode.selected = scan_mode = 0;
+			count = evaluated = std::min(end - start, full_batch);
+		}
+	}
 	if (scan_mode == 2) {
 		rc = neb2t_scan_combined_direct(first_scan->h, second_scan->h, header, start,
 		                                count, bound, hits, &nhits, &evaluated);
@@ -1025,7 +1092,7 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		                                count, bound, hits, &nhits, &evaluated);
 		if (rc) {
 			gpulog(LOG_WARNING, thr_id, "nebhash combined sparse scan failed (CUDA %d), retrying with full scan", rc);
-			mode.sparse_ok = mode.direct_ok = false;
+			mode.sparse_ok = mode.direct_ok = mode.pairs_ok = false;
 			mode.selected = scan_mode = 0;
 			count = evaluated = std::min(end - start, full_batch);
 		}
@@ -1086,9 +1153,20 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 				gpulog(LOG_INFO, thr_id, "nebhash direct: %.2f MH/s (%.2f%% evaluated)",
 				       direct_rate / 1e6, 100 * mode.coverage[2]);
 			}
+			if (mode.pairs_ok) {
+				unsigned best = 3;
+				for (unsigned i = 4; i < 3 + pair_shapes; ++i)
+					if (mode.rates[i][combined_batch_samples / 2] > mode.rates[best][combined_batch_samples / 2])
+						best = i;
+				if (mode.rates[best][combined_batch_samples / 2] > mode.rates[mode.selected][combined_batch_samples / 2] * 1.02)
+					mode.selected = best;
+				gpulog(LOG_INFO, thr_id, "nebhash pairs: 128 %.2f, 256 %.2f, 512 %.2f MH/s (%.2f%% evaluated), best %u threads",
+				       mode.rates[3][1] / 1e6, mode.rates[4][1] / 1e6, mode.rates[5][1] / 1e6,
+				       100 * mode.coverage[best], pair_threads[best - 3]);
+			}
 			gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: full %.2f MH/s, sparse %.2f MH/s (%.2f%% evaluated), using %s scan",
 			       first_slot, second_slot, full_rate / 1e6, sparse_rate / 1e6, 100 * mode.coverage[1],
-			       mode.selected == 2 ? "direct" : mode.selected == 1 ? "sparse" : "full");
+			       mode.selected >= 3 ? "pairs" : mode.selected == 2 ? "direct" : mode.selected == 1 ? "sparse" : "full");
 		}
 	}
 

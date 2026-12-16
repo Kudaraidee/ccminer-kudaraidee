@@ -91,6 +91,15 @@ The miner checks the direct path against CPU tickets and compares its median
 evaluated tickets/s with full and sparse scans. Low coverage can make direct
 slower; check `using ... scan` for the selected mode.
 
+**Pair scan.** For rolling jobs the miner can also precompute unordered
+pairs of active samples, including repeated draws. It sums the two gradients
+before clipping. The kernel checks the denser model first and completes a
+ticket only when each model has at most two active draws. CPU checks gate
+the 128/256/512-thread trials. The pair table costs `32 × A × (A+1) / 2`
+bytes plus index storage for each model with `A` active samples. Above 3200
+active samples per model, or with insufficient free VRAM, tuning proceeds
+without pairs. Table generation can add latency on model changes.
+
 During pool mining, each GPU reports evaluated tickets divided by scan time
 over roughly one second. The `accepted` line uses a moving average across
 GPUs, so it can lag after model changes. Skipped nonces do not count.
