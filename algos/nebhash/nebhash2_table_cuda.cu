@@ -1695,14 +1695,15 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
   return copy_scan_hits(second, hits, nhits);
 }
 
+static uint64_t pair_bytes(const neb2t_scan *s) {
+  const uint64_t a = s->nactive;
+  return 16 * a * (a + 1) + (s->n + a) * sizeof(uint32_t);
+}
+
 static int prepare_pairs(neb2t_scan *s) {
   if (s->pairs_ready) return 0;
   const uint32_t total = triangle(s->nactive);
-  const size_t bytes = (size_t)total * 32 + ((size_t)s->n + s->nactive) * sizeof(uint32_t);
-  size_t avail, capacity;
-  TRY(cudaMemGetInfo(&avail, &capacity));
-  if (avail < bytes + (size_t)s->capacity * sizeof(CombinedDraws) + (128u << 20))
-    return (int)cudaErrorMemoryAllocation;
+  const size_t bytes = (size_t)pair_bytes(s);
   if (!s->d_combined_queue)
     TRY(cudaMalloc(&s->d_combined_queue, (size_t)s->capacity * sizeof(CombinedDraws)));
   if (!s->d_pairs) TRY(cudaMalloc(&s->d_pairs, bytes));
@@ -1732,13 +1733,39 @@ static int prepare_pairs(neb2t_scan *s) {
   return 0;
 }
 
-int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second) {
-  // Cap the quadratic table at ~157 MiB per model and skip all-active models.
+int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second, neb2t_pair_info *info) {
+  *info = {};
+  info->active[0] = first->nactive;
+  info->active[1] = second->nactive;
+  info->reason = "invalid model or no zero-gradient row";
   for (auto s : {first, second})
-    if (!s->host_table || s->device != first->device || s->nactive >= s->n || s->nactive > 3200)
+    if (!s->host_table || s->device != first->device || s->nactive >= s->n)
       return (int)cudaErrorInvalidValue;
+  info->reason = "CUDA setup";
   TRY(cudaSetDevice(first->device));
   TRY(upload_combined_plans(first, second));
+  size_t avail, capacity;
+  TRY(cudaMemGetInfo(&avail, &capacity));
+  info->free_bytes = avail;
+  // Asymmetric slots can fit even when the denser slot alone exceeds 3200
+  // active rows. Bound total build work as well as additional VRAM required.
+  uint64_t needed = 0;
+  for (auto s : {first, second}) {
+    info->table_bytes += pair_bytes(s);
+    if (!s->pairs_ready) {
+      needed += pair_bytes(s);
+      if (!s->d_combined_queue) needed += (uint64_t)s->capacity * sizeof(CombinedDraws);
+    }
+  }
+  if (info->table_bytes > (512u << 20)) {
+    info->reason = "over 512 MiB table budget";
+    return (int)cudaErrorInvalidValue;
+  }
+  if (needed && needed + (128u << 20) > avail) {
+    info->reason = "insufficient VRAM with 128 MiB reserve";
+    return (int)cudaErrorMemoryAllocation;
+  }
+  info->reason = "CUDA table build";
   const bool had_first = first->pairs_ready, had_second = second->pairs_ready;
   int rc = prepare_pairs(first);
   if (!rc) rc = prepare_pairs(second);

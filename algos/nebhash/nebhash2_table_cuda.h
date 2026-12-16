@@ -27,7 +27,12 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                         uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits);
 // Optional model-local unordered pair tables, including repeated draws.
-int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second);
+typedef struct {
+  uint32_t active[2];
+  uint64_t table_bytes, free_bytes;
+  const char *reason;
+} neb2t_pair_info;
+int neb2t_prepare_pairs(neb2t_scan *first, neb2t_scan *second, neb2t_pair_info *info);
 int neb2t_scan_pairs(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
                      uint32_t start, uint32_t count, const uint8_t *bound,
                      uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, unsigned threads);

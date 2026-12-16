@@ -919,7 +919,7 @@ static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
 // Check real two-draw tickets, including the inclusive target boundary, before
 // considering a pair table. A single-model digest cannot be added after clipping.
 static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0,
-                          const Model &m1, const struct work *work)
+                          const Model &m1, const struct work *work, int thr_id)
 {
 	const uint32_t *flags[] = {neb2t_scan_flags(first), neb2t_scan_flags(second)};
 	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
@@ -941,23 +941,40 @@ static bool pair_selftest(neb2t_scan *first, neb2t_scan *second, const Model &m0
 			samples[(active[0] == 2) + 2 * (active[1] == 2)] = nonce;
 		if (samples[0] && samples[1] && samples[2] && samples[3]) break;
 	}
-	if ((!samples[1] && !samples[2] && !samples[3]) || neb2t_prepare_pairs(first, second))
+	if (!samples[1] && !samples[2] && !samples[3]) {
+		gpulog(LOG_INFO, thr_id, "nebhash pair table: no eligible two-draw ticket in 2048 samples");
 		return false;
+	}
+	neb2t_pair_info info;
+	const int status = neb2t_prepare_pairs(first, second, &info);
+	gpulog(LOG_INFO, thr_id, "nebhash pair table: active %u/%u + %u/%u, tables %.1f MiB, free %.1f MiB",
+	       info.active[0], sizes[0], info.active[1], sizes[1],
+	       info.table_bytes / 1048576.0, info.free_bytes / 1048576.0);
+	if (status) {
+		gpulog(LOG_INFO, thr_id, "nebhash pair table skipped: %s (status %d)", info.reason, status);
+		return false;
+	}
 	for (unsigned kind = 0; kind < 4; ++kind) {
 		const uint32_t nonce = samples[kind];
 		if (!nonce) continue;
 		uint8_t bound[32];
 		write_le32(header + 76, nonce);
 		if (!kind) memset(bound, 0xff, sizeof(bound));
-		else if (verify_combined_ticket(m0, m1, work, header, bound)) return false;
+		else if (verify_combined_ticket(m0, m1, work, header, bound)) {
+			gpulog(LOG_WARNING, thr_id, "nebhash pair table: CPU reference failed at nonce %u", nonce);
+			return false;
+		}
 		for (int pass = 0; pass < (kind ? 2 : 1); ++pass) {
 			if (pass)
 				for (unsigned i = 0; i < sizeof(bound) && bound[i]-- == 0; ++i) {}
 			for (unsigned threads : pair_threads) {
 				uint32_t hits[NEB_MAX_HITS + 1], nhits = 0, evaluated = 0;
-				if (neb2t_scan_pairs(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated, threads) ||
-				    evaluated != (kind != 0) || nhits != (kind && !pass) || (nhits && hits[0] != nonce))
+				const int rc = neb2t_scan_pairs(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated, threads);
+				if (rc || evaluated != (kind != 0) || nhits != (kind && !pass) || (nhits && hits[0] != nonce)) {
+					gpulog(LOG_WARNING, thr_id, "nebhash pair self-test failed: nonce %u, kind %u, pass %d, threads %u, CUDA %d, evaluated %u, hits %u",
+					       nonce, kind, pass, threads, rc, evaluated, nhits);
 					return false;
+				}
 			}
 		}
 	}
@@ -1010,9 +1027,9 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: sparse self-test %s",
 		       first_slot, second_slot, first_scan->combined_mode.sparse_ok ? "passed" : "unavailable, using full scan");
 		if (first_scan->combined_mode.sparse_ok && !nebwork_active() && work->xnonce2_len) {
-			first_scan->combined_mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work);
-			gpulog(LOG_INFO, thr_id, "nebhash pair table: %s",
-			       first_scan->combined_mode.pairs_ok ? "CPU/CUDA self-test passed" : "unavailable, skipping");
+			first_scan->combined_mode.pairs_ok = pair_selftest(first_scan->h, second_scan->h, *first, *second, work, thr_id);
+			if (first_scan->combined_mode.pairs_ok)
+				gpulog(LOG_INFO, thr_id, "nebhash pair table: CPU/CUDA self-test passed");
 		}
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
 	}

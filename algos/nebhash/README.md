@@ -96,8 +96,8 @@ pairs of active samples, including repeated draws. It sums the two gradients
 before clipping. The kernel checks the denser model first and completes a
 ticket only when each model has at most two active draws. CPU checks gate
 the 128/256/512-thread trials. The pair table costs `32 × A × (A+1) / 2`
-bytes plus index storage for each model with `A` active samples. Above 3200
-active samples per model, or with insufficient free VRAM, tuning proceeds
+bytes plus index storage for each model with `A` active samples. If the two
+tables exceed 512 MiB together or leave less than 128 MiB free, tuning proceeds
 without pairs. Table generation can add latency on model changes.
 
 During pool mining, each GPU reports evaluated tickets divided by scan time
