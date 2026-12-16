@@ -26,8 +26,12 @@ int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_
 // Evaluates both models in slot order and compares the combined ticket.
 int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                         uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits);
-// Combined scan of attempts with at most one active draw in either model.
+// Direct requires at most one active draw in EACH model; sparse requires
+// that condition in at least one model and walks the other as needed.
 // Only complete tickets count toward *evaluated.
+int neb2t_scan_combined_direct(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
+                               uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits,
+                               uint32_t *evaluated);
 int neb2t_scan_combined_sparse(neb2t_scan *first, neb2t_scan *second, const uint8_t *header, uint32_t start,
                                uint32_t count, const uint8_t *bound, uint32_t *hits, uint32_t *nhits,
                                uint32_t *evaluated);

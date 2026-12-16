@@ -84,6 +84,13 @@ calls and keeps the faster one; the sparse scan is used only after it has passed
 its self-test. An untrained model (including `--benchmark`) stays on the table
 scan.
 
+**Combined direct scan.** On jobs with a rolling extranonce2, the miner also
+tests a queue-free CUDA kernel. It finishes a ticket only when **both**
+models have at most one active draw each. Otherwise it skips that nonce.
+The miner checks the direct path against CPU tickets and compares its median
+evaluated tickets/s with full and sparse scans. Low coverage can make direct
+slower; check `using ... scan` for the selected mode.
+
 During pool mining, each GPU reports evaluated tickets divided by scan time
 over roughly one second. The `accepted` line uses a moving average across
 GPUs, so it can lag after model changes. Skipped nonces do not count.

@@ -96,13 +96,15 @@ struct CombinedBatchTune {
 
 struct CombinedModeTune {
 	bool sparse_ok = false;
-	bool use_sparse = false;
+	bool direct_ok = false;
+	unsigned selected = 0;
 	uint32_t batch = 0;
 	unsigned trials = 0;
-	double rates[2][combined_batch_samples] = {};
-	double coverage = 0;
+	double rates[3][combined_batch_samples] = {};
+	double coverage[3] = {};
 
-	bool tuning() const { return sparse_ok && trials < 2 * (combined_batch_samples + 1); }
+	unsigned modes() const { return direct_ok ? 3 : 2; }
+	bool tuning() const { return sparse_ok && trials < modes() * (combined_batch_samples + 1); }
 };
 
 struct ScanHandle {
@@ -838,8 +840,10 @@ static bool combined_selftest(int thr_id, neb2t_scan *first, neb2t_scan *second,
 }
 
 static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
-                                     const Model &m0, const Model &m1, const struct work *work)
+                                     const Model &m0, const Model &m1, const struct work *work,
+                                     bool &direct_ok)
 {
+	direct_ok = false;
 	const uint32_t *flags[] = {neb2t_scan_flags(first), neb2t_scan_flags(second)};
 	const uint32_t sizes[] = {g_datasets[work->neb_slot].n, g_datasets[work->neb_second_slot].n};
 	constexpr uint32_t start = 0x106d;
@@ -869,6 +873,7 @@ static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
 	if (!samples[0] && !samples[1] && !samples[2])
 		return false;
 
+	bool direct_passed = samples[0] != 0;
 	for (unsigned kind = 0; kind < 4; ++kind) {
 		const uint32_t nonce = samples[kind];
 		if (!nonce)
@@ -883,16 +888,27 @@ static bool combined_sparse_selftest(neb2t_scan *first, neb2t_scan *second,
 				return false;
 		}
 		uint32_t hits[NEB_MAX_HITS + 1], nhits = 0, evaluated = 0;
+		if (direct_passed) {
+			uint8_t target[32];
+			if (kind) memset(target, 0xff, sizeof(target));
+			else memcpy(target, bound, sizeof(target));
+			direct_passed = !neb2t_scan_combined_direct(first, second, header, nonce, 1, target, hits, &nhits, &evaluated)
+				&& evaluated == (kind == 0) && nhits == (kind == 0) && (kind || hits[0] == nonce);
+		}
 		if (neb2t_scan_combined_sparse(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated) ||
 		    evaluated != !skipped || nhits != !skipped || (!skipped && hits[0] != nonce))
 			return false;
 		if (!skipped) {
 			for (unsigned i = 0; i < sizeof(bound) && bound[i]-- == 0; ++i) {}
+			if (!kind && direct_passed)
+				direct_passed = !neb2t_scan_combined_direct(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated)
+					&& !nhits && evaluated == 1;
 			if (neb2t_scan_combined_sparse(first, second, header, nonce, 1, bound, hits, &nhits, &evaluated) ||
 			    nhits != 0 || evaluated != 1)
 				return false;
 		}
 	}
+	direct_ok = direct_passed;
 	return true;
 }
 
@@ -905,6 +921,8 @@ static uint32_t table_window(const struct work *work)
 	     : want >= (double)NEB_SCAN_CAP ? NEB_SCAN_CAP
 	     : (uint32_t)want;
 }
+
+extern bool nebwork_active(void);
 
 static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned long *hashes_done)
 {
@@ -935,7 +953,8 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		first_scan->combined_batch.reset();
 		first_scan->combined_mode = {};
 		first_scan->combined_mode.sparse_ok =
-			combined_sparse_selftest(first_scan->h, second_scan->h, *first, *second, work);
+			combined_sparse_selftest(first_scan->h, second_scan->h, *first, *second, work,
+			                         first_scan->combined_mode.direct_ok);
 		gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: sparse self-test %s",
 		       first_slot, second_slot, first_scan->combined_mode.sparse_ok ? "passed" : "unavailable, using full scan");
 		memcpy(first_scan->combined_test_hash, work->neb_second_model_hash, 32);
@@ -960,16 +979,26 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	uint32_t sparse_batch = combined_sparse_cap;
 	while (sparse_batch > combined_batches[0] && sparse_batch > work->targetdiff / 8.0)
 		sparse_batch /= 2;
-	if (mode.batch != sparse_batch) {
-		mode.batch = sparse_batch;
+	uint32_t direct_batch = 1u << 20;
+	while (direct_batch > sparse_batch && direct_batch > work->targetdiff / 8.0)
+		direct_batch /= 2;
+	// A fixed native header cannot roll extranonce2 after the direct scan
+	// consumes its nonce range. Retain the original scan policy there.
+	if (mode.direct_ok && (nebwork_active() || !work->xnonce2_len)) {
+		mode.direct_ok = false;
+		mode.batch = 0;
+	}
+	const uint32_t mode_batch = mode.direct_ok ? direct_batch : sparse_batch;
+	if (mode.batch != mode_batch) {
+		mode.batch = mode_batch;
 		mode.trials = 0;
-		mode.use_sparse = false;
+		mode.selected = 0;
 	}
 	const bool measure_mode = shapes_ready && !tuning && mode.tuning();
-	// Alternate the order in consecutive pairs to reduce clock and temperature bias.
-	const bool sparse_trial = (mode.trials + mode.trials / 2) & 1u;
-	bool sparse = mode.sparse_ok && (measure_mode ? sparse_trial : mode.use_sparse && !tuning);
-	const uint32_t requested = sparse ? sparse_batch : full_batch;
+	// Rotate each round so every eligible mode gets one warmup and three samples.
+	const unsigned trial = (mode.trials + mode.trials / mode.modes()) % mode.modes();
+	unsigned scan_mode = measure_mode ? trial : (shapes_ready && !tuning ? mode.selected : 0);
+	const uint32_t requested = scan_mode == 2 ? direct_batch : scan_mode == 1 ? sparse_batch : full_batch;
 	uint32_t count = std::min(end - start, requested);
 	const bool timed = (tuning || measure_mode) && count == requested;
 	using Clock = std::chrono::steady_clock;
@@ -981,16 +1010,27 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 	uint32_t evaluated = count;
 	const uint8_t *bound = (const uint8_t *)work->target;
 	int rc = 0;
-	if (sparse) {
+	if (scan_mode == 2) {
+		rc = neb2t_scan_combined_direct(first_scan->h, second_scan->h, header, start,
+		                                count, bound, hits, &nhits, &evaluated);
+		if (rc) {
+			gpulog(LOG_WARNING, thr_id, "nebhash direct scan failed (CUDA %d), retrying with full scan", rc);
+			mode.direct_ok = false;
+			mode.trials = mode.selected = scan_mode = 0;
+			count = evaluated = std::min(end - start, full_batch);
+		}
+	}
+	if (scan_mode == 1) {
 		rc = neb2t_scan_combined_sparse(first_scan->h, second_scan->h, header, start,
 		                                count, bound, hits, &nhits, &evaluated);
 		if (rc) {
 			gpulog(LOG_WARNING, thr_id, "nebhash combined sparse scan failed (CUDA %d), retrying with full scan", rc);
-			mode.sparse_ok = sparse = false;
+			mode.sparse_ok = mode.direct_ok = false;
+			mode.selected = scan_mode = 0;
 			count = evaluated = std::min(end - start, full_batch);
 		}
 	}
-	if (!sparse)
+	if (!scan_mode)
 		rc = neb2t_scan_combined(first_scan->h, second_scan->h, header, start, count, bound, hits, &nhits);
 	if (rc) {
 		applog(LOG_ERR, "nebhash: combined scan failed on GPU %d (%d)", device_map[thr_id], rc);
@@ -1024,14 +1064,13 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 		}
 	}
 
-	if (timed && measure_mode && mode.sparse_ok) {
+	if (timed && measure_mode && mode.sparse_ok && scan_mode == trial) {
 		const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
 		if (seconds > 0) {
-			const unsigned round = mode.trials++ / 2;
+			const unsigned round = mode.trials++ / mode.modes();
 			if (round > 0) {
-				mode.rates[sparse][round - 1] = evaluated / seconds;
-				if (sparse)
-					mode.coverage = (double)evaluated / count;
+				mode.rates[scan_mode][round - 1] = evaluated / seconds;
+				mode.coverage[scan_mode] = (double)evaluated / count;
 			}
 		}
 		if (!mode.tuning()) {
@@ -1039,10 +1078,17 @@ static int scan_combined(int thr_id, struct work *work, uint32_t end, unsigned l
 				std::sort(rates, rates + combined_batch_samples);
 			const double full_rate = mode.rates[0][combined_batch_samples / 2];
 			const double sparse_rate = mode.rates[1][combined_batch_samples / 2];
-			mode.use_sparse = sparse_rate > full_rate * 1.02;
+			mode.selected = sparse_rate > full_rate * 1.02 ? 1 : 0;
+			if (mode.direct_ok) {
+				const double direct_rate = mode.rates[2][combined_batch_samples / 2];
+				if (direct_rate > std::max(full_rate, sparse_rate) * 1.02)
+					mode.selected = 2;
+				gpulog(LOG_INFO, thr_id, "nebhash direct: %.2f MH/s (%.2f%% evaluated)",
+				       direct_rate / 1e6, 100 * mode.coverage[2]);
+			}
 			gpulog(LOG_INFO, thr_id, "nebhash combined slots %d+%d: full %.2f MH/s, sparse %.2f MH/s (%.2f%% evaluated), using %s scan",
-			       first_slot, second_slot, full_rate / 1e6, sparse_rate / 1e6, 100 * mode.coverage,
-			       mode.use_sparse ? "sparse" : "full");
+			       first_slot, second_slot, full_rate / 1e6, sparse_rate / 1e6, 100 * mode.coverage[1],
+			       mode.selected == 2 ? "direct" : mode.selected == 1 ? "sparse" : "full");
 		}
 	}
 

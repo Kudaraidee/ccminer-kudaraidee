@@ -358,6 +358,7 @@ static __device__ __forceinline__ uint32_t sparse_draws(const uint32_t *key, con
   return mask;
 }
 
+template <bool DirectOnly>
 __global__ void __launch_bounds__(128) select_combined_sparse(
     const uint32_t *flags0, uint32_t *dig0, uint32_t n0,
     const uint32_t *flags1, const uint32_t *dig1, uint32_t n1,
@@ -388,13 +389,13 @@ __global__ void __launch_bounds__(128) select_combined_sparse(
   const uint32_t queue_mask1 = __ballot_sync(0xffffffffu, walk1);
   const uint32_t direct_mask = __ballot_sync(0xffffffffu, direct);
   const unsigned lane = threadIdx.x & 31;
-  if (lane == 0 && direct_mask) atomicAdd(counts + 2, (uint32_t)__popc(direct_mask));
+  if (lane == 0 && direct_mask) atomicAdd(counts + (DirectOnly ? 0 : 2), (uint32_t)__popc(direct_mask));
   if (direct) {
     uint32_t digest[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) digest[i] = __ldg(dig1 + 8 * sample1 + i);
     finish_table_ticket<2>(digest, key, bound, hits, max_hits, start + offset, sample0, dig0);
-  } else if (walk0 || walk1) {
+  } else if (!DirectOnly && (walk0 || walk1)) {
     const uint32_t mask = walk0 ? queue_mask0 : queue_mask1;
     const unsigned leader = __ffs(mask) - 1;
     uint32_t base = lane == leader ? atomicAdd(counts + (walk0 ? 0 : 1), __popc(mask)) : 0u;
@@ -1589,6 +1590,25 @@ int neb2t_scan_combined(neb2t_scan *first, neb2t_scan *second, const uint8_t *he
   return copy_scan_hits(second, hits, nhits);
 }
 
+// When both draws have precomputed digests, skip queue writes, queue readback
+// and both table kernels. Only completed tickets contribute to d_eval.
+int neb2t_scan_combined_direct(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
+                              uint32_t start, uint32_t count, const uint8_t *bound,
+                              uint32_t *hits, uint32_t *nhits, uint32_t *evaluated) {
+  if (!first->host_table || !second->host_table || !count || first->device != second->device)
+    return (int)cudaErrorInvalidValue;
+  const int st = upload_job(second, header, bound);
+  if (st) return st;
+  TRY(cudaMemset(second->d_eval, 0, sizeof(uint32_t)));
+  select_combined_sparse<true><<<1 + (count - 1) / 128, 128>>>(
+      first->d_flags, first->d_dig, first->n, second->d_flags, second->d_dig, second->n,
+      second->d_header, second->d_cv, start, count, second->d_bound, second->d_hits,
+      second->max_hits, nullptr, nullptr, second->d_eval);
+  TRY(cudaGetLastError());
+  TRY(cudaMemcpy(evaluated, second->d_eval, sizeof(*evaluated), cudaMemcpyDeviceToHost));
+  return copy_scan_hits(second, hits, nhits);
+}
+
 int neb2t_scan_combined_sparse(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
                               uint32_t start, uint32_t count, const uint8_t *bound,
                               uint32_t *hits, uint32_t *nhits, uint32_t *evaluated) {
@@ -1619,7 +1639,7 @@ int neb2t_scan_combined_sparse(neb2t_scan *first, neb2t_scan *second, const uint
   for (uint32_t done = 0; done < count;) {
     const uint32_t part = std::min(count - done, sparse_chunk);
     TRY(cudaMemset(first->d_sparse_counts, 0, sizeof counts));
-    select_combined_sparse<<<(part + 127) / 128, 128>>>(first->d_flags, first->d_dig, first->n,
+    select_combined_sparse<false><<<(part + 127) / 128, 128>>>(first->d_flags, first->d_dig, first->n,
         second->d_flags, second->d_dig, second->n, second->d_header, second->d_cv, start + done, part,
         second->d_bound, second->d_hits, second->max_hits, q0, q1, first->d_sparse_counts);
     TRY(cudaGetLastError());
