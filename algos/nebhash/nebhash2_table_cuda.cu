@@ -74,9 +74,13 @@ static __device__ __constant__ TPlan P;
 
 __device__ __forceinline__ uint32_t warp_sum(uint32_t v)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __reduce_add_sync(0xffffffffu, v);
+#else
   for (int off = 16; off; off >>= 1)
     v += __shfl_down_sync(0xffffffffu, v, off);
   return v;
+#endif
 }
 
 __global__ void header_prefix(const uint32_t *header, uint32_t *cv) {
@@ -425,7 +429,11 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
                                                         const uint32_t *flags = nullptr, const uint32_t *single = nullptr,
                                                         const CombinedDraws *queue = nullptr, const uint32_t *queue_count = nullptr, uint32_t *keys = nullptr,
                                                         const SparseDraws *sparse_queue = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  // Linear cout is validated <= 32 in build(). Warp 0 can compact all
+  // outputs while warp 1 transposes the convolution masks independently.
+  constexpr bool BallotActive = true;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
   constexpr bool BallotActive = NT == 32;
 #else
   constexpr bool BallotActive = false;
@@ -543,11 +551,11 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         if (tid == 0) active_count[i] = __popc(mask);
       }
     }
-    if (NT != 32 && tid < NEB_NB)
+    if (!BallotActive && NT != 32 && tid < NEB_NB)
       for (int i = 0; i < plan.nlayers; i++)
         if (plan.kind[i] != LINEAR && plan.am[i] >= 0)
           smask[i][tid] = __ldg((const uint32_t *)(rows + idx[tid] * (uint32_t)plan.row + plan.am[i]));
-    __syncthreads();
+    if (!BallotActive) __syncthreads();
     if (!BallotActive && tid < plan.nlayers && plan.kind[tid] == LINEAR) {
       int count = 0;
       for (int o = 0; o < plan.cout[tid]; o++) {
@@ -556,8 +564,8 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
       }
       active_count[tid] = count;
     }
-    // the channel masks: warps 1.. while warp 0 compacts the linear errors; a one-warp block does both in turn
-    if (NT == 32) {
+    // One warp transposes 16 sample masks into up to 32 channel masks.
+    if (NT == 32 || (BallotActive && tid / 32 == 1)) {
       static_assert(NEB_NB == 16, "channel masks transpose 16 sample positions");
       const unsigned sample = tid & 15;
       const unsigned first_channel = tid & 16;
@@ -569,9 +577,10 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         bits = transpose_activity_step<2, 0x3333u>(bits, sample);
         bits = transpose_activity_step<4, 0x0f0fu>(bits, sample);
         bits = transpose_activity_step<8, 0x00ffu>(bits, sample);
-        if (tid < plan.cout[i]) cm[i][tid] = bits;
+        const int channel = tid & 31;
+        if (channel < plan.cout[i]) cm[i][channel] = bits;
       }
-    } else if (tid >= 32) {
+    } else if (!BallotActive && tid >= 32) {
       const int o = tid - 32;
       for (int i = 0; i < plan.nlayers; i++) {
         if (plan.kind[i] == LINEAR || plan.am[i] < 0 || o >= plan.cout[i]) continue;
@@ -816,13 +825,13 @@ __global__ void NEB_TABLE_BOUNDS table_kernel(const uint8_t *__restrict__ rows, 
         if (!(tid & 31)) wsum[k][warp] = v;
       }
       __syncthreads();
-      if (!tid) {
-        for (int k = 0; k < 8; k++) {
-          uint32_t v = 0;
-          for (int w = 0; w < NT / 32; w++) v += wsum[k][w];
-          lanes[k] = v + plan.linear_zero[k];
-        }
+      if (tid < 8) {
+        uint32_t v = 0;
+#pragma unroll
+        for (int w = 0; w < NT / 32; w++) v += wsum[tid][w];
+        lanes[tid] = v + plan.linear_zero[tid];
       }
+      if (warp == 0) __syncwarp();
     }
     if (tid == 0)
       finish_table_ticket<Mode>(lanes, key, bound, hits, max_hits, nonce,
