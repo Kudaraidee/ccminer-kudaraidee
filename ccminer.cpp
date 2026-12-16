@@ -1346,6 +1346,17 @@ static bool submit_upstream_work(CURL *curl, struct work *work)
 
 		// neb-pool/1: [login, job_id, extranonce2(hex), time(number), nonce(number)]
 		if (opt_algo == ALGO_NEBHASH && work->is_nebhash) {
+			// Drop shares for expired/replaced jobs to avoid pool-side rejects
+			if (have_stratum && !opt_submit_stale && work->height &&
+			    (work->height < g_work.height ||
+			    (strlen(work->job_id + 8) && strlen(g_work.job_id + 8) &&
+			     strncmp(work->job_id + 8, g_work.job_id + 8, sizeof(g_work.job_id) - 8)))) {
+				pool->stales_count++;
+				if (opt_debug)
+					applog(LOG_DEBUG, "nebhash stale share dropped (job %s replaced)",
+						work->job_id + 8);
+				return true;
+			}
 			if (nebwork_active()) {
 				/* NEB work protocol: Share / Submit frames (core/util.cpp) */
 				stratum.sharediff = work->sharediff[idnonce];

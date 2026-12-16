@@ -535,13 +535,13 @@ __global__ void __launch_bounds__(512) combined_pairs(
 // Compact survivors of the dense model within each CTA. Each warp reserves
 // one contiguous range; the second ChaCha block and final BLAKE3 run only in
 // the packed warps. Keep the original nonce and model order for submission.
-constexpr unsigned compact_threads = 256;
-__global__ void __launch_bounds__(compact_threads) compact_pairs(
+template <unsigned NT>
+__global__ void __launch_bounds__(NT) compact_pairs(
     PairModel dense, PairModel other, unsigned counter, const uint32_t *header,
     const uint32_t *cv, uint32_t start, uint32_t count, const uint32_t *bound,
     uint32_t *hits, uint32_t max_hits, uint32_t *evaluated, uint32_t *triple_table) {
-  __shared__ uint32_t keys[8][compact_threads], nonces[compact_threads], used;
-  __shared__ uint32_t *digests[compact_threads];
+  __shared__ uint32_t keys[8][NT], nonces[NT], used;
+  __shared__ uint32_t *digests[NT];
   const unsigned tid = threadIdx.x, lane = tid & 31;
   if (!tid) used = 0;
   uint32_t key[8], *left = nullptr;
@@ -1895,8 +1895,10 @@ static PairModel pair_model(neb2t_scan *s) {
 
 int neb2t_scan_compact(neb2t_scan *first, neb2t_scan *second, const uint8_t *header,
                        uint32_t start, uint32_t count, const uint8_t *bound,
-                       uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, int hybrid) {
-  if (!first->pairs_ready || !second->pairs_ready || !count) return (int)cudaErrorInvalidValue;
+                       uint32_t *hits, uint32_t *nhits, uint32_t *evaluated, int hybrid,
+                       unsigned threads) {
+  if (!first->pairs_ready || !second->pairs_ready || !count ||
+      (threads != 128 && threads != 256 && threads != 512)) return (int)cudaErrorInvalidValue;
   const unsigned dense = dense_slot(first, second);
   neb2t_scan *other = dense ? first : second;
   if (hybrid && (!other->d_triples || other->triple_built != triples(other->nactive)))
@@ -1904,10 +1906,21 @@ int neb2t_scan_compact(neb2t_scan *first, neb2t_scan *second, const uint8_t *hea
   const int st = upload_job(second, header, bound);
   if (st) return st;
   TRY(cudaMemset(second->d_eval, 0, sizeof(uint32_t)));
-  compact_pairs<<<1 + (count - 1) / compact_threads, compact_threads>>>(
-      pair_model(dense ? second : first), pair_model(other), dense, second->d_header, second->d_cv,
-      start, count, second->d_bound, second->d_hits, second->max_hits, second->d_eval,
-      hybrid ? other->d_triples : nullptr);
+  if (threads == 128)
+    compact_pairs<128><<<1 + (count - 1) / 128, 128>>>(
+        pair_model(dense ? second : first), pair_model(other), dense, second->d_header, second->d_cv,
+        start, count, second->d_bound, second->d_hits, second->max_hits, second->d_eval,
+        hybrid ? other->d_triples : nullptr);
+  else if (threads == 512)
+    compact_pairs<512><<<1 + (count - 1) / 512, 512>>>(
+        pair_model(dense ? second : first), pair_model(other), dense, second->d_header, second->d_cv,
+        start, count, second->d_bound, second->d_hits, second->max_hits, second->d_eval,
+        hybrid ? other->d_triples : nullptr);
+  else
+    compact_pairs<256><<<1 + (count - 1) / 256, 256>>>(
+        pair_model(dense ? second : first), pair_model(other), dense, second->d_header, second->d_cv,
+        start, count, second->d_bound, second->d_hits, second->max_hits, second->d_eval,
+        hybrid ? other->d_triples : nullptr);
   TRY(cudaGetLastError());
   TRY(cudaMemcpy(evaluated, second->d_eval, sizeof(*evaluated), cudaMemcpyDeviceToHost));
   return copy_scan_hits(second, hits, nhits);
