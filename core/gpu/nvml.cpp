@@ -115,7 +115,26 @@ nvml_handle * nvml_create()
 		nvml_dll = wrap_dlopen("nvml.dll");
 		if (nvml_dll == NULL)
 #endif
-		return NULL;
+		{
+#ifdef __linux__
+			/* CUDA 12.9+ may ship libnvidia-ml at alternate locations;
+			 * try common fallbacks so temperature/fan monitoring works
+			 * on modern driver/CUDA combinations. */
+			static const char *fallbacks[] = {
+				"libnvidia-ml.so.1",
+				"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so",
+				"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+				"/usr/lib/x86_64-linux-gnu/nvidia/current/libnvidia-ml.so",
+				"/usr/lib/nvidia-current/libnvidia-ml.so",
+				NULL
+			};
+			for (int f = 0; fallbacks[f] != NULL; f++) {
+				nvml_dll = wrap_dlopen(fallbacks[f]);
+				if (nvml_dll != NULL) break;
+			}
+#endif
+			if (nvml_dll == NULL) return NULL;
+		}
 	}
 
 	nvmlh = (nvml_handle *) calloc(1, sizeof(nvml_handle));
