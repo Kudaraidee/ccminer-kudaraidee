@@ -116,7 +116,7 @@ std::string gen_progpowloop(const pp_params& p, uint64_t period, bool ampere)
         : "l"(g_dag + offset) : "memory");
 )CUDA";
     else
-        s << "    data_dag = __ldg(g_dag + offset);\n";
+        s << "    data_dag.s[0] = __ldg(&g_dag[offset].s[0]); data_dag.s[1] = __ldg(&g_dag[offset].s[1]); data_dag.s[2] = __ldg(&g_dag[offset].s[2]); data_dag.s[3] = __ldg(&g_dag[offset].s[3]);\n";
 
     const int max_ops = p.cnt_cache > p.cnt_math ? p.cnt_cache : p.cnt_math;
     for (int i = 0; i < max_ops; ++i)
