@@ -108,15 +108,20 @@ std::string gen_progpowloop(const pp_params& p, uint64_t period, bool ampere)
     s << "    offset = __shfl_sync(0xFFFFFFFFu, mix[0], loop % PROGPOW_LANES, PROGPOW_LANES);\n";
     s << "    offset %= PROGPOW_DAG_ELEMENTS;\n";
     s << "    offset = offset * PROGPOW_LANES + (lane_id ^ loop) % PROGPOW_LANES;\n";
-    // Stream random 16-byte DAG reads through L2 on Ampere; use read-only
-    // __ldg on Pascal/Volta so repeated DAG node hits stay in the texture cache.
+    // Stream random 16-byte DAG reads through L2 on Ampere; use one vector
+    // read-only load on Pascal/Volta so the four words stay a single 128-bit
+    // transaction (the old four __ldg calls issued four separate LDG.E.32
+    // instructions for the same 16-byte item).
     if (ampere)
         s << R"CUDA(    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(data_dag.s[0]), "=r"(data_dag.s[1]), "=r"(data_dag.s[2]), "=r"(data_dag.s[3])
         : "l"(g_dag + offset) : "memory");
 )CUDA";
     else
-        s << "    data_dag.s[0] = __ldg(&g_dag[offset].s[0]); data_dag.s[1] = __ldg(&g_dag[offset].s[1]); data_dag.s[2] = __ldg(&g_dag[offset].s[2]); data_dag.s[3] = __ldg(&g_dag[offset].s[3]);\n";
+        s << R"CUDA(    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(data_dag.s[0]), "=r"(data_dag.s[1]), "=r"(data_dag.s[2]), "=r"(data_dag.s[3])
+        : "l"(g_dag + offset) : "memory");
+)CUDA";
 
     const int max_ops = p.cnt_cache > p.cnt_math ? p.cnt_cache : p.cnt_math;
     for (int i = 0; i < max_ops; ++i)
