@@ -22,6 +22,7 @@ void emberpow_log_tuning(int thr_id, uint64_t period, double baseline, double fa
                          double fast512, int winner);
 void emberpow_log_jit(int thr_id, uint64_t period, const char* status, double compile_ms,
                       double lookup_ms, uint64_t hits, uint64_t misses);
+void emberpow_log_block_tuning(int thr_id, uint32_t tpb, double r128, double r256, double r512);
 
 // Opaque per-GPU core handle.
 void* emberpow_core_create(int sm_arch, int thr_id);

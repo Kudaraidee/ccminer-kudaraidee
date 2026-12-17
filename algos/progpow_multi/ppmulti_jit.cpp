@@ -344,11 +344,10 @@ std::string gen_device_entry(const pp_params& p, bool ampere)
 }
 
 // Persistent grid-stride search kernel: each group of PROGPOW_LANES threads
-// processes one nonce per inner iteration, then advances by num_groups groups.
-// This avoids re-launching the kernel for every batch and keeps the GPU busy
-// between result readbacks. The per-nonce computation is identical to the
-// one-shot entry (same keccak seed, fill_mix, 64 DAG rounds, digest reduction,
-// final keccak) so consensus is preserved bit-for-bit.
+// processes a new group of PROGPOW_LANES contiguous nonces on every iteration.
+// Per-nonce computation is identical to the one-shot entry (same keccak seed,
+// fill_mix, 64 DAG rounds, digest reduction, final keccak), so consensus is
+// preserved bit-for-bit while kernel re-launches are avoided.
 std::string gen_persistent_entry(const pp_params& p, bool ampere)
 {
     std::stringstream s;
@@ -368,10 +367,14 @@ std::string gen_persistent_entry(const pp_params& p, bool ampere)
         s << "    __shared__ __align__(16) uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
     else
         s << "    __shared__ uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
-    s << "    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;\n";
-    s << "    const uint32_t group_id = gid / PROGPOW_LANES;\n";
-    s << "    const uint32_t num_groups = (gridDim.x * blockDim.x) / PROGPOW_LANES;\n";
     s << "    const uint32_t lane_id = threadIdx.x & (PROGPOW_LANES - 1);\n";
+    // A 16-lane group can be the only active group in its warp on the final
+    // grid-stride iteration, so its shuffles synchronize only its own half.
+    s << "    const uint32_t lane_mask = 0xFFFFu << (threadIdx.x & 16u);\n";
+    s << "    const uint32_t gid0 = blockIdx.x * blockDim.x + threadIdx.x;\n";
+    s << "    const uint32_t group_id = gid0 / PROGPOW_LANES;\n";
+    s << "    const uint32_t num_groups = (gridDim.x * blockDim.x) / PROGPOW_LANES;\n";
+    s << "    const uint64_t stride = (uint64_t)num_groups * PROGPOW_LANES;\n";
 
     if (p.seal_mode == PP_SEAL_SEEDWORDS)
     {
@@ -393,12 +396,14 @@ std::string gen_persistent_entry(const pp_params& p, bool ampere)
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
 )CUDA";
     }
     else if (ember)
     {
         s << "    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x)\n"
           << "        reinterpret_cast<dag_t*>(c_dag)[i] = g_dag[i];\n";
+        s << "    __syncthreads();\n\n";
     }
     else
     {
@@ -408,123 +413,116 @@ std::string gen_persistent_entry(const pp_params& p, bool ampere)
           << "        #pragma unroll\n"
           << "        for (int i = 0; i < PROGPOW_DAG_LOADS; ++i) c_dag[word + i] = load.s[i];\n"
           << "    }\n";
+        s << "    __syncthreads();\n\n";
     }
-    if (!ampere) s << "    __syncthreads();\n\n";
 
-    // Grid-stride loop: each group processes PROGPOW_LANES nonces per pass.
-    s << "    uint64_t nonce_base = start_nonce + (uint64_t)group_id * PROGPOW_LANES;\n";
-    s << "    uint64_t end = start_nonce + total_count;\n";
-    s << "    while (nonce_base < end) {\n";
-
-    // Per-nonce computation (identical to one-shot entry, nonce comes from
-    // nonce_base + h instead of start_nonce + gid).
-    s << "        for (uint32_t h = 0; h < PROGPOW_LANES; ++h) {\n";
-    s << "            const uint64_t nonce = nonce_base + h;\n";
-    s << "            const uint32_t lane_id2 = threadIdx.x & (PROGPOW_LANES - 1);\n";
+    // Grid-stride loop: every group processes PROGPOW_LANES contiguous nonces
+    // per iteration. total_count must be a multiple of PROGPOW_LANES (the host
+    // rounds it to whole 256-thread blocks), so a group's lanes are always all
+    // in range.
+    s << "    for (uint64_t base_gid = (uint64_t)group_id * PROGPOW_LANES;\n";
+    s << "         base_gid < total_count; base_gid += stride) {\n";
+    s << "        const uint64_t gid = base_gid + lane_id;\n";
+    s << "        const uint64_t nonce = start_nonce + gid;\n\n";
 
     // Initial keccak seed for this thread's own nonce.
-    s << (zano ? "            uint32_t state2[2];\n" : "            uint32_t state2[8];\n");
-    s << "            {\n";
-    s << "                uint32_t state[25];\n";
-    s << "                #pragma unroll\n";
-    s << "                for (int i = 0; i < 8; ++i) state[i] = header[i];\n";
-    s << "                state[8] = (uint32_t)nonce;\n";
-    s << "                state[9] = (uint32_t)(nonce >> 32);\n";
-    s << gen_seal(p, "                ", 10);
-    s << "                keccak_f800(state);\n";
+    s << (zano ? "        uint32_t state2[2];\n" : "        uint32_t state2[8];\n");
+    s << "        {\n";
+    s << "            uint32_t state[25];\n";
+    s << "            #pragma unroll\n";
+    s << "            for (int i = 0; i < 8; ++i) state[i] = header[i];\n";
+    s << "            state[8] = (uint32_t)nonce;\n";
+    s << "            state[9] = (uint32_t)(nonce >> 32);\n";
+    s << gen_seal(p, "            ", 10);
+    s << "            keccak_f800(state);\n";
     if (zano)
-        s << "                state2[0] = cuda_swab32(state[1]); state2[1] = cuda_swab32(state[0]);\n";
+        s << "            state2[0] = cuda_swab32(state[1]); state2[1] = cuda_swab32(state[0]);\n";
     else
-        s << "                #pragma unroll\n"
-          << "                for (int i = 0; i < 8; ++i) state2[i] = state[i];\n";
-    s << "            }\n\n";
-
-    if (ampere)
-        s << "            asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
-          << "            __syncthreads();\n";
+        s << "            #pragma unroll\n"
+          << "            for (int i = 0; i < 8; ++i) state2[i] = state[i];\n";
+    s << "        }\n\n";
 
     // The first two FNV steps depend only on the nonce, not the lane.
     if (ember)
-        s << "            const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, state2[0]);\n"
-          << "            const uint32_t w = fnv1a_d(z, state2[1]);\n";
-    s << "            uint32_t digest[8];\n";
+        s << "        const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, state2[0]);\n"
+          << "        const uint32_t w = fnv1a_d(z, state2[1]);\n";
+    s << "        uint32_t digest[8];\n";
+    s << "        #pragma unroll 1\n";
+    s << "        for (uint32_t h = 0; h < PROGPOW_LANES; ++h) {\n";
+    s << "            uint32_t mix[PROGPOW_REGS];\n";
+    s << "            const uint32_t s0 = __shfl_sync(lane_mask, " << (ember ? "z" : "state2[0]") << ", h, PROGPOW_LANES);\n";
+    s << "            const uint32_t s1 = __shfl_sync(lane_mask, " << (ember ? "w" : "state2[1]") << ", h, PROGPOW_LANES);\n";
+    s << "            " << (ember ? "fill_mix_zw" : "fill_mix") << "(s0, s1, lane_id, mix);\n\n";
     s << "            #pragma unroll 1\n";
-    s << "            for (uint32_t hh = 0; hh < PROGPOW_LANES; ++hh) {\n";
-    s << "                uint32_t mix[PROGPOW_REGS];\n";
-    s << "                const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "z" : "state2[0]") << ", hh, PROGPOW_LANES);\n";
-    s << "                const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "w" : "state2[1]") << ", hh, PROGPOW_LANES);\n";
-    s << "                " << (ember ? "fill_mix_zw" : "fill_mix") << "(s0, s1, lane_id2, mix);\n\n";
-    s << "                #pragma unroll 1\n";
-    s << "                for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
-    s << "                    " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag);\n\n";
-    s << "                uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
-    s << "                #pragma unroll\n";
-    s << "                for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
-    s << "                uint32_t dt[8];\n";
+    s << "            for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
+    s << "                " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag);\n\n";
+    s << "            uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
+    s << "            #pragma unroll\n";
+    s << "            for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
+    s << "            uint32_t dt[8];\n";
     if (zano || ember)
     {
-        s << "                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, digest_lane, 8, PROGPOW_LANES);\n"
-          << "                const uint32_t folded = fnv1a_d(fnv1a_d(FNV_OFFSET_BASIS, digest_lane), other);\n"
-          << "                #pragma unroll\n";
-        s << "                for (int j = 0; j < 8; ++j)\n"
-          << "                    dt[j] = __shfl_sync(0xFFFFFFFFu, folded, j, PROGPOW_LANES);\n\n";
+        s << "            const uint32_t other = __shfl_xor_sync(lane_mask, digest_lane, 8, PROGPOW_LANES);\n"
+          << "            const uint32_t folded = fnv1a_d(fnv1a_d(FNV_OFFSET_BASIS, digest_lane), other);\n"
+          << "            #pragma unroll\n";
+        s << "            for (int j = 0; j < 8; ++j)\n"
+          << "                dt[j] = __shfl_sync(lane_mask, folded, j, PROGPOW_LANES);\n\n";
     }
     else
     {
+        s << "            #pragma unroll\n";
+        s << "            for (int i = 0; i < 8; ++i) dt[i] = FNV_OFFSET_BASIS;\n";
+        s << "            for (uint32_t i = 0; i < PROGPOW_LANES; i += 8)\n";
         s << "                #pragma unroll\n";
-        s << "                for (int i = 0; i < 8; ++i) dt[i] = FNV_OFFSET_BASIS;\n";
-        s << "                for (uint32_t i = 0; i < PROGPOW_LANES; i += 8)\n";
-        s << "                    #pragma unroll\n";
-        s << "                    for (int j = 0; j < 8; ++j)\n";
-        s << "                        FNV1A(dt[j], __shfl_sync(0xFFFFFFFFu, digest_lane, i + j, PROGPOW_LANES));\n\n";
+        s << "                for (int j = 0; j < 8; ++j)\n";
+        s << "                    FNV1A(dt[j], __shfl_sync(lane_mask, digest_lane, i + j, PROGPOW_LANES));\n\n";
     }
-    s << "                if (hh == lane_id2)\n";
-    s << "                    #pragma unroll\n";
-    s << "                    for (int i = 0; i < 8; ++i) digest[i] = dt[i];\n";
-    s << "            }\n\n";
+    s << "            if (h == lane_id)\n";
+    s << "                #pragma unroll\n";
+    s << "                for (int i = 0; i < 8; ++i) digest[i] = dt[i];\n";
+    s << "        }\n\n";
 
     // Final keccak for this thread's nonce.
-    s << "            uint32_t state[25];\n";
+    s << "        uint32_t state[25];\n";
     if (zano)
     {
-        s << "            for (int i = 0; i < 8; ++i) state[i] = header[i];\n"
-          << "            state[8] = state2[0]; state[9] = state2[1];\n"
-          << "            for (int i = 0; i < 8; ++i) state[10 + i] = digest[i];\n";
-        s << gen_seal(p, "            ", 18);
+        s << "        for (int i = 0; i < 8; ++i) state[i] = header[i];\n"
+          << "        state[8] = state2[0]; state[9] = state2[1];\n"
+          << "        for (int i = 0; i < 8; ++i) state[10 + i] = digest[i];\n";
+        s << gen_seal(p, "        ", 18);
     }
     else
     {
-        s << "            #pragma unroll\n"
-          << "            for (int i = 0; i < 8; ++i) state[i] = state2[i];\n"
-          << "            #pragma unroll\n"
-          << "            for (int i = 8; i < 16; ++i) state[i] = digest[i - 8];\n";
-        s << gen_seal(p, "            ", 16);
+        s << "        #pragma unroll\n"
+          << "        for (int i = 0; i < 8; ++i) state[i] = state2[i];\n"
+          << "        #pragma unroll\n"
+          << "        for (int i = 8; i < 16; ++i) state[i] = digest[i - 8];\n";
+        s << gen_seal(p, "        ", 16);
     }
-    s << "            keccak_f800(state);\n\n";
-    s << "            const uint64_t res = ((uint64_t)cuda_swab32(state[0]) << 32) | cuda_swab32(state[1]);\n";
-    s << "            if (res > target) continue;\n\n";
+    s << "        keccak_f800(state);\n\n";
+    s << "        const uint64_t res = ((uint64_t)cuda_swab32(state[0]) << 32) | cuda_swab32(state[1]);\n";
+    s << "        if (res > target) continue;\n\n";
     if (ember)
     {
-        s << "            const uint32_t slot = atomicAdd(result_count, 1u);\n"
-          << "            if (slot >= " << EMBERPOW_MAX_SHARES << "u) continue;\n"
-          << "            result[slot].nonce_lo = (uint32_t)(nonce - start_nonce);\n"
-          << "            result[slot].found = 1;\n";
-        s << "            {\n";
-        s << "                #pragma unroll\n";
-        s << "                for (int i = 0; i < 8; ++i) { result[slot].mix[i] = digest[i]; result[slot].final[i] = state[i]; }\n";
-        s << "            }\n";
+        s << "        const uint32_t slot = atomicAdd(result_count, 1u);\n"
+          << "        if (slot >= " << EMBERPOW_MAX_SHARES << "u) continue;\n"
+          << "        result[slot].nonce_lo = (uint32_t)gid;\n"
+          << "        result[slot].found = 1;\n";
+        s << "        {\n";
+        s << "            #pragma unroll\n";
+        s << "            for (int i = 0; i < 8; ++i) { result[slot].mix[i] = digest[i]; result[slot].final[i] = state[i]; }\n";
+        s << "        }\n";
     }
     else
     {
-        s << "            if (atomicExch(result_count, 1u) == 0u) {\n";
-        s << "                result->nonce_lo = (uint32_t)(nonce - start_nonce);\n";
-        s << "                #pragma unroll\n";
-        s << "                for (int i = 0; i < 8; ++i) { result->mix[i] = digest[i]; result->final[i] = state[i]; }\n";
-        s << "            }\n";
+        s << "        if (atomicExch(result_count, 1u) == 0u) {\n";
+        s << "            result->found = 1;\n";
+        s << "            result->nonce_lo = (uint32_t)gid;\n";
+        s << "            #pragma unroll\n";
+        s << "            for (int i = 0; i < 8; ++i) { result->mix[i] = digest[i]; result->final[i] = state[i]; }\n";
+        s << "        }\n";
     }
-    s << "        }\n"; // end for h
-    s << "        nonce_base += (uint64_t)num_groups * PROGPOW_LANES;\n";
-    s << "    }\n"; // end while
+    s << "    }\n"; // end for base_gid
     s << "}\n"; // end kernel
 
     return s.str();
@@ -597,7 +595,7 @@ bool ppmulti_jit::compile(uint64_t period, uint32_t num_items, CUfunction* fn, b
     snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", sm_arch_);
     const char* opts[] = { arch_opt, "--std=c++14", "--maxrregcount=128" };
     const auto start = std::chrono::steady_clock::now();
-    nr = nvrtcCompileProgram(prog, 2, opts);
+    nr = nvrtcCompileProgram(prog, 3, opts);
     compile_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     if (nr != NVRTC_SUCCESS)

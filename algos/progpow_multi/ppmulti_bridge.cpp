@@ -138,10 +138,10 @@ static int ppmulti_scan(const pp_params* pp, int thr_id, struct work* work,
     if (!work->is_kawpow) { *hashes_done = 0; return 0; }
 
     uint32_t throughput = cuda_default_throughput(thr_id, 1U << 20);
-    // The search kernel runs 256-thread blocks with one nonce per thread. Round
-    // the scanned range to whole blocks so the launch cannot cover nonces past
-    // throughput (which would overlap the next launch's start_nonce), and so the
-    // reported hashes_done matches exactly what was scanned.
+    // The persistent kernel processes whole 16-lane nonce groups. Round the
+    // scanned range to whole 256-thread blocks so the launch never covers
+    // nonces past throughput (which would overlap the next launch's
+    // start_nonce), and so hashes_done matches exactly what was scanned.
     throughput &= ~255u;
     if (throughput == 0) throughput = 256;
 

@@ -75,6 +75,13 @@ extern "C" void emberpow_log_jit(int thr_id, uint64_t period, const char* status
 			(unsigned long long)hits, (unsigned long long)misses);
 }
 
+extern "C" void emberpow_log_block_tuning(int thr_id, uint32_t tpb, double r128, double r256, double r512)
+{
+	if (!opt_quiet)
+		gpulog(LOG_INFO, thr_id, "EmberPow block tuning: 128=%.2f 256=%.2f 512=%.2f MH/s, selected %u",
+			r128, r256, r512, tpb);
+}
+
 // Called on the scan thread before submit_work copies the job into its queue.
 extern "C" void emberpow_select_share(int thr_id, struct work* work, int slot)
 {
@@ -170,6 +177,10 @@ extern "C" int scanhash_emberpow(int thr_id, struct work* work, uint32_t max_non
 	// lower intensities, and use shorter bursts when thermally constrained.
 	const uint32_t cap = duty < 100 ? (1u << 17) : (1u << 20);
 	throughput = emberpow::batch_size(throughput < cap ? throughput : cap, duty, 256);
+	// The persistent kernel processes whole 16-lane nonce groups, and every
+	// launch covers exactly the reported range.
+	if (throughput < 256) throughput = 256;
+	throughput &= ~255u;
 	if (api_thr_id != -1) api_set_throughput(thr_id, throughput);
 	if (!opt_quiet && s_intensity_log[thr_id].due(throughput, emberpow::clock::now()))
 		gpulog(LOG_INFO, thr_id, "EmberPow intensity %.2f, %u threads, target duty %d%%",

@@ -50,6 +50,10 @@ extern "C" int scanhash_kawpow(int thr_id, struct work* work, uint32_t max_nonce
 	if (!work->is_kawpow) { *hashes_done = 0; return 0; }
 
 	uint32_t throughput = cuda_default_throughput(thr_id, 1U << 20);
+	// Keep the scanned range to whole 256-thread blocks so the persistent
+	// grid-stride kernel never covers nonces past the reported range.
+	throughput &= ~255u;
+	if (throughput == 0) throughput = 256;
 
 	if (!s_init[thr_id]) {
 		cudaSetDevice(dev_id);
