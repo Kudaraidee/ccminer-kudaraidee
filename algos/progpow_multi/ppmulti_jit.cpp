@@ -101,23 +101,22 @@ std::string gen_progpowloop(const pp_params& p, uint64_t period, bool ampere)
       << "(const uint32_t loop,\n"
       << "        uint32_t* mix,\n"
       << "        const dag_t* __restrict__ g_dag,\n"
-      << "        const uint32_t* __restrict__ c_dag,\n"
-      << "        const uint32_t hack_false)\n{\n";
+      << "        const uint32_t* __restrict__ c_dag)\n{\n";
     s << "    dag_t data_dag;\n";
     s << "    uint32_t offset, data;\n";
     s << "    const uint32_t lane_id = threadIdx.x & (PROGPOW_LANES - 1);\n";
     s << "    offset = __shfl_sync(0xFFFFFFFFu, mix[0], loop % PROGPOW_LANES, PROGPOW_LANES);\n";
     s << "    offset %= PROGPOW_DAG_ELEMENTS;\n";
     s << "    offset = offset * PROGPOW_LANES + (lane_id ^ loop) % PROGPOW_LANES;\n";
-    // Stream random 16-byte DAG reads through L2 on Ampere.
+    // Stream random 16-byte DAG reads through L2 on Ampere; use read-only
+    // __ldg on Pascal/Volta so repeated DAG node hits stay in the texture cache.
     if (ampere)
         s << R"CUDA(    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(data_dag.s[0]), "=r"(data_dag.s[1]), "=r"(data_dag.s[2]), "=r"(data_dag.s[3])
         : "l"(g_dag + offset) : "memory");
 )CUDA";
     else
-        s << "    data_dag = g_dag[offset];\n";
-    s << "    if (hack_false) __threadfence_block();\n";
+        s << "    data_dag = __ldg(g_dag + offset);\n";
 
     const int max_ops = p.cnt_cache > p.cnt_math ? p.cnt_cache : p.cnt_math;
     for (int i = 0; i < max_ops; ++i)
@@ -146,8 +145,6 @@ std::string gen_progpowloop(const pp_params& p, uint64_t period, bool ampere)
             s << "    " << merge(lane(dst), "data", sel2);
         }
     }
-
-    s << "    if (hack_false) __threadfence_block();\n";
     for (int i = 0; i < PP_DAG_LOADS; ++i)
     {
         const uint32_t dst = (i == 0) ? 0 : st.next_dst();
@@ -190,7 +187,7 @@ std::string gen_device_entry(const pp_params& p, bool ampere)
       << (ampere ? "__launch_bounds__(512, 2) ember_search86" : "progpow_search") << "(\n"
       << "    const uint32_t* __restrict__ header, uint64_t start_nonce,\n"
       << "    const dag_t* __restrict__ g_dag,\n"
-      << "    uint64_t target, ppmulti_result* __restrict__ result, uint32_t hack_false)\n{\n";
+      << "    uint64_t target, ppmulti_result* __restrict__ result)\n{\n";
     const bool ember = is_emberpow(p);
     if (ember)
         s << "    __shared__ __align__(16) uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
@@ -278,8 +275,7 @@ std::string gen_device_entry(const pp_params& p, bool ampere)
     s << "        for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
     // EmberPow always passes zero. Specialize the inlined round so the compiler
     // can remove both conditional fences while retaining the shared launch ABI.
-    s << "            " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag, "
-      << (ember ? "0u" : "hack_false") << ");\n\n";
+    s << "            " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag);\n\n";
     s << "        uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
     s << "        #pragma unroll\n";
     s << "        for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
@@ -410,7 +406,7 @@ bool ppmulti_jit::compile(uint64_t period, uint32_t num_items, CUfunction* fn, b
 
     char arch_opt[64];
     snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", sm_arch_);
-    const char* opts[] = { arch_opt, "--std=c++14" };
+    const char* opts[] = { arch_opt, "--std=c++14", "--maxrregcount=128" };
     const auto start = std::chrono::steady_clock::now();
     nr = nvrtcCompileProgram(prog, 2, opts);
     compile_ms_ = std::chrono::duration<double, std::milli>(

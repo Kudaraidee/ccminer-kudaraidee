@@ -216,10 +216,9 @@ static int test_kernel(core_state* s, int height, CUfunction fn, uint32_t thread
     CUdeviceptr ddag = (CUdeviceptr)s->dag.dag();
     CUdeviceptr dres = (CUdeviceptr)s->d_result;
     uint64_t start_nonce = start;
-    uint64_t target = ~0ull;  // accept anything
-    uint32_t hack_false = 0;
+    uint64_t target = ~0ull;
     // Use the actual block size for the asynchronous shared-memory copies.
-    void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres, &hack_false };
+    void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres };
     if (cuLaunchKernel(fn, 1, 1, 1, threads, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return 0;
 
@@ -305,8 +304,7 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     CUdeviceptr dres = (CUdeviceptr)s->d_result;
     uint64_t start = start_nonce;
     uint64_t target64 = target_top64(target32);
-    uint32_t hack_false = 0;
-    void* args[] = { &dhdr, &start, &ddag, &target64, &dres, &hack_false };
+    void* args[] = { &dhdr, &start, &ddag, &target64, &dres };
     const auto begin = emberpow::clock::now();
     if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;

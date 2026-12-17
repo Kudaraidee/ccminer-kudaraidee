@@ -211,8 +211,7 @@ extern "C" int ppmulti_core_selftest(void* h, int height)
     CUdeviceptr dres = (CUdeviceptr)s->d_result;
     uint64_t start_nonce = start;
     uint64_t target = ~0ull;  // accept anything
-    uint32_t hack_false = 0;
-    void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres, &hack_false };
+    void* args[] = { &dhdr, &start_nonce, &ddag, &target, &dres };
     if (cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;
     if (!cu_ok(cuCtxSynchronize(), "self-test kernel")) return -1;
@@ -268,8 +267,7 @@ extern "C" int ppmulti_core_search(void* h, const unsigned char* header32, uint6
     CUdeviceptr dres = (CUdeviceptr)s->d_result;
     uint64_t start = start_nonce;
     uint64_t target64 = target_top64(target32);
-    uint32_t hack_false = 0;
-    void* args[] = { &dhdr, &start, &ddag, &target64, &dres, &hack_false };
+    void* args[] = { &dhdr, &start, &ddag, &target64, &dres };
     if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;
     if (!cu_ok(cuCtxSynchronize(), "search kernel")) return -1;
