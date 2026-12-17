@@ -77,6 +77,7 @@ public:
     }
 
     CUfunction ampere_fn() const { return active->ampere_fn(); }
+    CUfunction persistent_fn() const { return active->persistent_fn(); }
 
     bool get(uint64_t period, uint32_t items, CUfunction* fn)
     {
@@ -145,11 +146,21 @@ struct core_state
     emberpow::launch_tuning tuning;
     uint32_t* d_header = nullptr;
     ppmulti_result* d_result = nullptr;
+    uint32_t* d_result_count = nullptr;
+    CUfunction persistent_fn = nullptr;
+    // Persistent-kernel block-size tuning: test 128/256/512 threads per block,
+    // measure MH/s for each, then lock to the best. Prevents launch overhead
+    // and keeps the GPU saturated between result readbacks.
+    uint32_t tune_tpb = 256;
+    bool tune_done = false;
+    double tune_rates[3] = {};   // index 0=128, 1=256, 2=512
+    bool tune_tested[3] = {};    // whether each size has been measured
 
     ~core_state()
     {
         if (d_header) cudaFree(d_header);
         if (d_result) cudaFree(d_result);
+        if (d_result_count) cudaFree(d_result_count);
     }
 };
 
@@ -175,6 +186,7 @@ extern "C" void* emberpow_core_create(int sm_arch, int thr_id)
     core_state* s = new core_state(sm_arch, thr_id);
     if (cudaMalloc(&s->d_header, 32) != cudaSuccess) { delete s; return nullptr; }
     if (cudaMalloc(&s->d_result, EMBERPOW_MAX_SHARES * sizeof(ppmulti_result)) != cudaSuccess) { delete s; return nullptr; }
+    if (cudaMalloc(&s->d_result_count, sizeof(uint32_t)) != cudaSuccess) { delete s; return nullptr; }
     return s;
 }
 
@@ -269,71 +281,105 @@ extern "C" int emberpow_core_search(void* h, const unsigned char* header32, uint
     core_state* s = static_cast<core_state*>(h);
     const uint64_t period = (uint64_t)height / kPpEmberpow.period_length;
     const uint32_t items = s->dag.dataset_items_128() / 2u;  // 256-byte items
-    CUfunction fn;
-    if (!s->jit.get(period, items, &fn)) return -1;
 
-    using tuning = emberpow::launch_tuning;
-    auto& tune = s->tuning;
-    const auto ampere = s->jit.ampere_fn();
-    // Never introduce padding nonces or time throttled launches.
-    const bool eligible = ampere && duty == 100 && throughput && throughput % 512 == 0;
-    if (eligible && (tune.period != period || tune.batch != throughput)) {
-        tune = {};
-        tune.period = period;
-        tune.batch = throughput;
-        if (!test_kernel(s, height, ampere, 256) || !test_kernel(s, height, ampere, 512)) {
-            tune.disabled = true;
-            std::fprintf(stderr, "EmberPow GPU %d: SM86 test failed, using baseline\n", s->thr_id);
+    // Get the JIT module for this period (compiles if needed), then prefer the
+    // persistent kernel (grid-stride). Fall back to one-shot if unavailable.
+    CUfunction dummy;
+    if (!s->jit.get(period, items, &dummy)) return -1;
+    CUfunction fn = s->jit.persistent_fn();
+    if (!fn) fn = dummy;
+
+    // --- Block-size tuning: measure 128/256/512 threads per block, pick best ---
+    const uint32_t block_sizes[3] = {128u, 256u, 512u};
+    const int n_blocks = 24;  // fixed grid: 24 blocks, grid-stride handles any batch
+    if (!s->tune_done) {
+        int idx = -1;
+        for (int i = 0; i < 3; ++i) {
+            if (!s->tune_tested[i]) { idx = i; break; }
+        }
+        if (idx >= 0) {
+            const uint32_t tpb = block_sizes[idx];
+            // Only test sizes supported by the architecture (Pascal max 1024/block, all fine).
+            if (throughput && tpb <= throughput) {
+                uint32_t count = 0;
+                cudaMemset(s->d_result_count, 0, sizeof(uint32_t));
+                cudaMemset(s->d_result, 0, EMBERPOW_MAX_SHARES * sizeof(ppmulti_result));
+                cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice);
+
+                const uint32_t grid = n_blocks;
+                CUdeviceptr dhdr = (CUdeviceptr)s->d_header;
+                CUdeviceptr ddag = (CUdeviceptr)s->dag.dag();
+                CUdeviceptr dres = (CUdeviceptr)s->d_result;
+                CUdeviceptr drc = (CUdeviceptr)s->d_result_count;
+                uint64_t start = start_nonce;
+                uint64_t target64 = target_top64(target32);
+                void* args[] = { &dhdr, &start, &throughput, &ddag, &target64, &dres, &drc };
+                const auto begin = emberpow::clock::now();
+                if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) == CUDA_SUCCESS) {
+                    cuCtxSynchronize();
+                    const auto end = emberpow::clock::now();
+                    const double us = std::chrono::duration<double, std::micro>(end - begin).count();
+                    if (us > 0)
+                        s->tune_rates[idx] = (double)throughput / us / 1e6;  // MH/s
+                    cudaMemcpy(&count, s->d_result_count, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                }
+            }
+            s->tune_tested[idx] = true;
+            // If all sizes tested, pick the best.
+            bool all_done = true;
+            for (int i = 0; i < 3; ++i) if (!s->tune_tested[i]) all_done = false;
+            if (all_done) {
+                s->tune_done = true;
+                s->tune_tpb = 256;
+                double best = 0;
+                for (int i = 0; i < 3; ++i)
+                    if (s->tune_rates[i] > best) { best = s->tune_rates[i]; s->tune_tpb = block_sizes[i]; }
+            }
+            return 0;  // tuning launch: no real mining
         }
     }
-    // RTX 30/40 (sm_86/89/120): 512 threads per block hides DAG latency better
-    // than 256 on shared-memory-limited ProgPoW kernels. Pascal/Volta keep 256.
-    const bool use_512 = ampere && duty == 100;
-    const uint32_t tpb = use_512 ? 512u : 256u;
-    if (use_512 && ampere) fn = ampere;
 
-    // Restore the real header after testing, and clear only the atomic count.
+    const uint32_t tpb = s->tune_tpb;
+    const uint32_t grid = n_blocks;
+
+    // Restore the real header and clear the atomic counter.
     if (cudaMemcpy(s->d_header, header32, 32, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemset(s->d_result, 0, sizeof(uint32_t)) != cudaSuccess)
+        cudaMemset(s->d_result_count, 0, sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(s->d_result, 0, sizeof(uint32_t)) != cudaSuccess)  // clear found flag only
         return -1;
-
-    const uint32_t grid = (throughput + tpb - 1) / tpb;
 
     CUdeviceptr dhdr = (CUdeviceptr)s->d_header;
     CUdeviceptr ddag = (CUdeviceptr)s->dag.dag();
     CUdeviceptr dres = (CUdeviceptr)s->d_result;
+    CUdeviceptr drc = (CUdeviceptr)s->d_result_count;
     uint64_t start = start_nonce;
     uint64_t target64 = target_top64(target32);
-    void* args[] = { &dhdr, &start, &ddag, &target64, &dres };
+    void* args[] = { &dhdr, &start, &throughput, &ddag, &target64, &dres, &drc };
     const auto begin = emberpow::clock::now();
     if (cuLaunchKernel(fn, grid, 1, 1, tpb, 1, 1, 0, nullptr, args, nullptr) != CUDA_SUCCESS)
         return -1;
 
-    // The blocking copy follows the kernel on the same default stream.
-    ppmulti_result r;
-    if (cuMemcpyDtoH(&r, dres, sizeof(r)) != CUDA_SUCCESS)
+    // Blocking readback follows the kernel on the same default stream.
+    uint32_t found_count = 0;
+    if (cuMemcpyDtoH(&found_count, drc, sizeof(uint32_t)) != CUDA_SUCCESS)
         return -1;
     const auto end = emberpow::clock::now();
     s->next_launch = emberpow::next_launch(begin, end, duty);
-    if (eligible && !tune.disabled && !tune.complete()) {
-        const double us = std::chrono::duration<double, std::micro>(end - begin).count();
-        if (us > 0 && tune.record(throughput / us))
-            emberpow_log_tuning(s->thr_id, period, tune.median(tuning::baseline),
-                tune.median(tuning::ampere256), tune.median(tuning::ampere512), tune.winner);
-    }
-    if (!r.found) return 0;
 
-    // The common empty or single-hit launch needs only one result transfer.
-    ppmulti_result extra[EMBERPOW_MAX_SHARES - 1];
-    const unsigned count = r.found > EMBERPOW_MAX_SHARES ? EMBERPOW_MAX_SHARES : r.found;
-    if (count > 1 && cuMemcpyDtoH(extra, dres + sizeof(r), (count - 1) * sizeof(r)) != CUDA_SUCCESS)
+    if (!found_count) return 0;
+
+    // Read back all hits.
+    const unsigned count = found_count > EMBERPOW_MAX_SHARES ? EMBERPOW_MAX_SHARES : found_count;
+    ppmulti_result results[EMBERPOW_MAX_SHARES];
+    if (cuMemcpyDtoH(results, dres, count * sizeof(ppmulti_result)) != CUDA_SUCCESS)
         return -1;
+
     const auto header = header_from_bytes(header32);
     ethash::hash256 boundary;
     memcpy(boundary.bytes, target32, 32);
     int valid = 0;
     for (unsigned i = 0; i < count; ++i) {
-        const uint32_t gid = i ? extra[i - 1].nonce_lo : r.nonce_lo;
+        const uint32_t gid = results[i].nonce_lo;
         if (gid >= throughput) continue;
         const uint64_t nonce = start_nonce + gid;
         const auto hr = progpow_pp::hash(s->dag.host_context(), kPpEmberpow, height, header, nonce);

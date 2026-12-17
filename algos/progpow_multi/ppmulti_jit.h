@@ -38,12 +38,14 @@ public:
 
     bool get(uint64_t period, uint32_t num_items, CUfunction* fn);
     CUfunction ampere_fn() const { return ampere_fn_; }
+    CUfunction persistent_fn() const { return persistent_fn_; }
     double compile_ms() const { return compile_ms_; }
     int compiles() const { return compiles_; }
 
 private:
     bool compile(uint64_t period, uint32_t num_items, CUfunction* fn, bool ampere);
     CUfunction ampere_fn_ = nullptr;
+    CUfunction persistent_fn_ = nullptr;
     int sm_arch_;
     pp_params params_;
     double compile_ms_ = 0;

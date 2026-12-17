@@ -343,6 +343,193 @@ std::string gen_device_entry(const pp_params& p, bool ampere)
     return s.str();
 }
 
+// Persistent grid-stride search kernel: each group of PROGPOW_LANES threads
+// processes one nonce per inner iteration, then advances by num_groups groups.
+// This avoids re-launching the kernel for every batch and keeps the GPU busy
+// between result readbacks. The per-nonce computation is identical to the
+// one-shot entry (same keccak seed, fill_mix, 64 DAG rounds, digest reduction,
+// final keccak) so consensus is preserved bit-for-bit.
+std::string gen_persistent_entry(const pp_params& p, bool ampere)
+{
+    std::stringstream s;
+    const bool ember = is_emberpow(p);
+    const bool zano = p.seal_mode == PP_SEAL_ZANO;
+
+    // struct ppmulti_result is defined by gen_device_entry (non-Ampere) or
+    // ppmulti_jit.h (Ampere); do not redefine here.
+    s << "extern \"C\" __global__ void "
+      << (ampere ? "__launch_bounds__(512, 2) ember_persistent86" : "progpow_persistent") << "(\n"
+      << "    const uint32_t* __restrict__ header, uint64_t start_nonce,\n"
+      << "    uint64_t total_count,\n"
+      << "    const dag_t* __restrict__ g_dag,\n"
+      << "    uint64_t target, ppmulti_result* __restrict__ result,\n"
+      << "    uint32_t* __restrict__ result_count)\n{\n";
+    if (ember)
+        s << "    __shared__ __align__(16) uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
+    else
+        s << "    __shared__ uint32_t c_dag[PROGPOW_CACHE_WORDS];\n";
+    s << "    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;\n";
+    s << "    const uint32_t group_id = gid / PROGPOW_LANES;\n";
+    s << "    const uint32_t num_groups = (gridDim.x * blockDim.x) / PROGPOW_LANES;\n";
+    s << "    const uint32_t lane_id = threadIdx.x & (PROGPOW_LANES - 1);\n";
+
+    if (p.seal_mode == PP_SEAL_SEEDWORDS)
+    {
+        s << "    const uint32_t sw[15] = {";
+        for (int i = 0; i < 15; ++i)
+        {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "0x%08Xu", p.seed_words[i]);
+            s << (i ? "," : "") << buf;
+        }
+        s << "};\n";
+    }
+
+    if (ampere)
+    {
+        s << R"CUDA(    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x) {
+        const uint32_t dst = (uint32_t)__cvta_generic_to_shared(c_dag + i * PROGPOW_DAG_LOADS);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(g_dag + i) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+)CUDA";
+    }
+    else if (ember)
+    {
+        s << "    for (uint32_t i = threadIdx.x; i < PROGPOW_CACHE_WORDS / PROGPOW_DAG_LOADS; i += blockDim.x)\n"
+          << "        reinterpret_cast<dag_t*>(c_dag)[i] = g_dag[i];\n";
+    }
+    else
+    {
+        s << "    for (uint32_t word = threadIdx.x * PROGPOW_DAG_LOADS; word < PROGPOW_CACHE_WORDS;\n"
+          << "         word += blockDim.x * PROGPOW_DAG_LOADS) {\n"
+          << "        dag_t load = g_dag[word / PROGPOW_DAG_LOADS];\n"
+          << "        #pragma unroll\n"
+          << "        for (int i = 0; i < PROGPOW_DAG_LOADS; ++i) c_dag[word + i] = load.s[i];\n"
+          << "    }\n";
+    }
+    if (!ampere) s << "    __syncthreads();\n\n";
+
+    // Grid-stride loop: each group processes PROGPOW_LANES nonces per pass.
+    s << "    uint64_t nonce_base = start_nonce + (uint64_t)group_id * PROGPOW_LANES;\n";
+    s << "    uint64_t end = start_nonce + total_count;\n";
+    s << "    while (nonce_base < end) {\n";
+
+    // Per-nonce computation (identical to one-shot entry, nonce comes from
+    // nonce_base + h instead of start_nonce + gid).
+    s << "        for (uint32_t h = 0; h < PROGPOW_LANES; ++h) {\n";
+    s << "            const uint64_t nonce = nonce_base + h;\n";
+    s << "            const uint32_t lane_id2 = threadIdx.x & (PROGPOW_LANES - 1);\n";
+
+    // Initial keccak seed for this thread's own nonce.
+    s << (zano ? "            uint32_t state2[2];\n" : "            uint32_t state2[8];\n");
+    s << "            {\n";
+    s << "                uint32_t state[25];\n";
+    s << "                #pragma unroll\n";
+    s << "                for (int i = 0; i < 8; ++i) state[i] = header[i];\n";
+    s << "                state[8] = (uint32_t)nonce;\n";
+    s << "                state[9] = (uint32_t)(nonce >> 32);\n";
+    s << gen_seal(p, "                ", 10);
+    s << "                keccak_f800(state);\n";
+    if (zano)
+        s << "                state2[0] = cuda_swab32(state[1]); state2[1] = cuda_swab32(state[0]);\n";
+    else
+        s << "                #pragma unroll\n"
+          << "                for (int i = 0; i < 8; ++i) state2[i] = state[i];\n";
+    s << "            }\n\n";
+
+    if (ampere)
+        s << "            asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
+          << "            __syncthreads();\n";
+
+    // The first two FNV steps depend only on the nonce, not the lane.
+    if (ember)
+        s << "            const uint32_t z = fnv1a_d(FNV_OFFSET_BASIS, state2[0]);\n"
+          << "            const uint32_t w = fnv1a_d(z, state2[1]);\n";
+    s << "            uint32_t digest[8];\n";
+    s << "            #pragma unroll 1\n";
+    s << "            for (uint32_t hh = 0; hh < PROGPOW_LANES; ++hh) {\n";
+    s << "                uint32_t mix[PROGPOW_REGS];\n";
+    s << "                const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "z" : "state2[0]") << ", hh, PROGPOW_LANES);\n";
+    s << "                const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, " << (ember ? "w" : "state2[1]") << ", hh, PROGPOW_LANES);\n";
+    s << "                " << (ember ? "fill_mix_zw" : "fill_mix") << "(s0, s1, lane_id2, mix);\n\n";
+    s << "                #pragma unroll 1\n";
+    s << "                for (uint32_t loop = 0; loop < PROGPOW_CNT_DAG; ++loop)\n";
+    s << "                    " << (ampere ? "emberLoop86" : "progPowLoop") << "(loop, mix, g_dag, c_dag);\n\n";
+    s << "                uint32_t digest_lane = FNV_OFFSET_BASIS;\n";
+    s << "                #pragma unroll\n";
+    s << "                for (int i = 0; i < PROGPOW_REGS; ++i) FNV1A(digest_lane, mix[i]);\n\n";
+    s << "                uint32_t dt[8];\n";
+    if (zano || ember)
+    {
+        s << "                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, digest_lane, 8, PROGPOW_LANES);\n"
+          << "                const uint32_t folded = fnv1a_d(fnv1a_d(FNV_OFFSET_BASIS, digest_lane), other);\n"
+          << "                #pragma unroll\n";
+        s << "                for (int j = 0; j < 8; ++j)\n"
+          << "                    dt[j] = __shfl_sync(0xFFFFFFFFu, folded, j, PROGPOW_LANES);\n\n";
+    }
+    else
+    {
+        s << "                #pragma unroll\n";
+        s << "                for (int i = 0; i < 8; ++i) dt[i] = FNV_OFFSET_BASIS;\n";
+        s << "                for (uint32_t i = 0; i < PROGPOW_LANES; i += 8)\n";
+        s << "                    #pragma unroll\n";
+        s << "                    for (int j = 0; j < 8; ++j)\n";
+        s << "                        FNV1A(dt[j], __shfl_sync(0xFFFFFFFFu, digest_lane, i + j, PROGPOW_LANES));\n\n";
+    }
+    s << "                if (hh == lane_id2)\n";
+    s << "                    #pragma unroll\n";
+    s << "                    for (int i = 0; i < 8; ++i) digest[i] = dt[i];\n";
+    s << "            }\n\n";
+
+    // Final keccak for this thread's nonce.
+    s << "            uint32_t state[25];\n";
+    if (zano)
+    {
+        s << "            for (int i = 0; i < 8; ++i) state[i] = header[i];\n"
+          << "            state[8] = state2[0]; state[9] = state2[1];\n"
+          << "            for (int i = 0; i < 8; ++i) state[10 + i] = digest[i];\n";
+        s << gen_seal(p, "            ", 18);
+    }
+    else
+    {
+        s << "            #pragma unroll\n"
+          << "            for (int i = 0; i < 8; ++i) state[i] = state2[i];\n"
+          << "            #pragma unroll\n"
+          << "            for (int i = 8; i < 16; ++i) state[i] = digest[i - 8];\n";
+        s << gen_seal(p, "            ", 16);
+    }
+    s << "            keccak_f800(state);\n\n";
+    s << "            const uint64_t res = ((uint64_t)cuda_swab32(state[0]) << 32) | cuda_swab32(state[1]);\n";
+    s << "            if (res > target) continue;\n\n";
+    if (ember)
+    {
+        s << "            const uint32_t slot = atomicAdd(result_count, 1u);\n"
+          << "            if (slot >= " << EMBERPOW_MAX_SHARES << "u) continue;\n"
+          << "            result[slot].nonce_lo = (uint32_t)(nonce - start_nonce);\n"
+          << "            result[slot].found = 1;\n";
+        s << "            {\n";
+        s << "                #pragma unroll\n";
+        s << "                for (int i = 0; i < 8; ++i) { result[slot].mix[i] = digest[i]; result[slot].final[i] = state[i]; }\n";
+        s << "            }\n";
+    }
+    else
+    {
+        s << "            if (atomicExch(result_count, 1u) == 0u) {\n";
+        s << "                result->nonce_lo = (uint32_t)(nonce - start_nonce);\n";
+        s << "                #pragma unroll\n";
+        s << "                for (int i = 0; i < 8; ++i) { result->mix[i] = digest[i]; result->final[i] = state[i]; }\n";
+        s << "            }\n";
+    }
+    s << "        }\n"; // end for h
+    s << "        nonce_base += (uint64_t)num_groups * PROGPOW_LANES;\n";
+    s << "    }\n"; // end while
+    s << "}\n"; // end kernel
+
+    return s.str();
+}
+
 } // anonymous namespace
 
 std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t num_items, int sm_arch)
@@ -360,9 +547,11 @@ std::string ppmulti_progpow_source(const pp_params& p, uint64_t period, uint32_t
     s << "\n// ProgPoW program (" << (p.name ? p.name : "progpow") << ") for period " << period << "\n";
     s << gen_progpowloop(p, period, false);
     s << gen_device_entry(p, false);
+    s << gen_persistent_entry(p, false);
     if (sm_arch >= 86 && is_emberpow(p)) {
         s << gen_progpowloop(p, period, true);
         s << gen_device_entry(p, true);
+        s << gen_persistent_entry(p, true);
     }
     return s.str();
 }
@@ -457,12 +646,23 @@ bool ppmulti_jit::compile(uint64_t period, uint32_t num_items, CUfunction* fn, b
         cuModuleUnload(mod);
         return false;
     }
+    CUfunction pf = nullptr;
+    cr = cuModuleGetFunction(&pf, mod,
+        ampere ? "ember_persistent86" : "progpow_persistent");
+    if (cr != CUDA_SUCCESS)
+    {
+        const char* es = nullptr; cuGetErrorString(cr, &es);
+        fprintf(stderr, "ppmulti_jit: cuModuleGetFunction (persistent): %s\n", es ? es : "?");
+        cuModuleUnload(mod);
+        return false;
+    }
 
     if (cached_module_)
         cuModuleUnload(cached_module_);
     ampere_fn_ = nullptr;
     if (ampere && cuModuleGetFunction(&ampere_fn_, mod, "ember_search86") != CUDA_SUCCESS)
         ampere_fn_ = nullptr;
+    persistent_fn_ = pf;
     cached_module_ = mod;
     cached_fn_ = f;
     cached_period_ = period;
