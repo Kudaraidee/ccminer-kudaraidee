@@ -13,7 +13,7 @@ namespace mh_v2 {
 #include "miner.h"
 
 namespace {
-constexpr unsigned capacity = 64;
+constexpr unsigned capacity = 120;
 constexpr size_t pad_bytes = MH_LINE_COUNT * MH_LINE_WORDS * sizeof(mh_v2::mh_u64);
 static_assert(pad_bytes == 16 * 1024 * 1024, "MercaHash V2 scratchpad");
 
@@ -28,8 +28,18 @@ struct Batch {
 		size_t available, total;
 		cudaError_t err = cudaMemGetInfo(&available, &total);
 		if (err != cudaSuccess) return err;
+		// Budget half the free VRAM for scratchpads. Keep the measured
+		// Pascal batch size specific to the six-SM GTX 1050 Ti.
+		int dev;
+		cudaDeviceProp props;
+		if ((err = cudaGetDevice(&dev)) != cudaSuccess ||
+		    (err = cudaGetDeviceProperties(&props, dev)) != cudaSuccess)
+			return err;
+		const bool gp107 = props.major == 6 && props.minor == 1 && props.multiProcessorCount == 6;
+		const unsigned limit = gp107 ? capacity : 64;
 		size = (unsigned)(available / 2 / pad_bytes);
-		if (size > capacity) size = capacity;
+		if (size > limit) size = limit;
+		if (size >= 8) size -= size % mh_v2::MIX_HASHES;
 		if (size < 7) return cudaErrorMemoryAllocation;
 		if ((err = cudaMalloc(&input, size * 80)) != cudaSuccess ||
 		    (err = cudaMalloc(&output, size * 32)) != cudaSuccess ||

@@ -37,7 +37,7 @@ int main() {
     memset(w.target,0,32);
     auto start=std::chrono::steady_clock::now();
     unsigned long total=0;
-    for (int i=0;i<5;i++) {
+    for (int i=0;i<30;i++) {
         w.data[19]=total;
         assert(scanhash_mercahash(0,&w,UINT32_MAX,&done)==0);
         total+=done;
@@ -49,6 +49,9 @@ int main() {
     w.data[19]=UINT32_MAX-2;
     memset(w.target,255,32);
     assert(scanhash_mercahash(0,&w,UINT32_MAX,&done)==3 && done==3 && w.nonces[2]==UINT32_MAX);
+    w.data[19]=0;
+    assert(scanhash_mercahash(0,&w,119,&done)==MAX_NONCES);
+    assert(done==MAX_NONCES && w.data[19]==MAX_NONCES-1);
     std::vector<unsigned char> pad(16 * 1024 * 1024);
     unsigned char header[80];
     compare=true;

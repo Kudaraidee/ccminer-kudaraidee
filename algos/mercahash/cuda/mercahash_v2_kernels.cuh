@@ -7,6 +7,15 @@ template<unsigned W> __device__ __forceinline__ mh_u64 exchange(mh_u64 x, unsign
 }
 
 constexpr unsigned FILL_THREADS=16,HASHES_PER_BLOCK=16;
+// cudaMalloc and the 64-byte line stride guarantee 16-byte alignment.
+__device__ __forceinline__ void store_fill_line(mh_u64 *pad, unsigned id, unsigned i, const Line &line)
+{
+    ulonglong2 *dst = reinterpret_cast<ulonglong2 *>(
+        pad + (mh_u64(id) * MH_LINE_COUNT + i) * MH_LINE_WORDS);
+    #pragma unroll
+    for (unsigned j = 0; j < MH_LINE_WORDS / 2; ++j)
+        dst[j] = make_ulonglong2(line.v[2*j], line.v[2*j+1]);
+}
 __global__ void research_fill(mh_u64* states,mh_u64* scratchpad,unsigned count,unsigned begin,unsigned end) {
  const unsigned id=(blockIdx.x*blockDim.x+threadIdx.x)*1;
  if(id>=count) return;
@@ -70,13 +79,7 @@ s0[7]=mh_rotl(s0[7]^s0[11],63);
             line.v[j] = s0[j] ^ s0[j + 8];
         }
 
-        // Experimental single-thread scratchpad fill.
-          for (unsigned j = 0; j < MH_LINE_WORDS; ++j) {
-              if(id0<count) scratchpad[
-                  (mh_u64)id0 * MH_LINE_COUNT * MH_LINE_WORDS
-                  + (mh_u64)i * MH_LINE_WORDS + j
-              ] = line.v[j];
-          }
+        store_fill_line(scratchpad, id0, i, line);
 
         // Feed the newly generated line back into the evolving s0.
         s0[0] += line.v[3];
@@ -148,13 +151,7 @@ s0[4]=mh_rotl(s0[4]^s0[9],63);
             line.v[j] = s0[j] ^ s0[j + 8];
         }
 
-        // Experimental single-thread scratchpad fill.
-          for (unsigned j = 0; j < MH_LINE_WORDS; ++j) {
-              if(id0<count) scratchpad[
-                  (mh_u64)id0 * MH_LINE_COUNT * MH_LINE_WORDS
-                  + (mh_u64)i * MH_LINE_WORDS + j
-              ] = line.v[j];
-          }
+        store_fill_line(scratchpad, id0, i, line);
 
         // Feed the newly generated line back into the evolving s0.
         s0[0] += line.v[3];
