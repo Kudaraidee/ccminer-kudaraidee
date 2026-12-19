@@ -183,7 +183,7 @@ s0[4]=mh_rotl(s0[4]^s0[9],63);
 
 
 namespace mh_v2 {
-constexpr unsigned MIX_WIDTH=1,MIX_THREADS=8,MIX_HASHES=8;
+constexpr unsigned MIX_WIDTH=1,MIX_THREADS=16,MIX_HASHES=16;
 __device__ __forceinline__ void ResearchWriteLine(mh_u64* scratchpad,mh_u64 index,Line line,unsigned stride,unsigned id) {
     const unsigned lane=threadIdx.x%MIX_WIDTH;
 for(unsigned j=lane;j<8;j+=MIX_WIDTH) scratchpad[mh_u64(id)*262144*8+index*8+j]=line.v[j];
@@ -369,12 +369,13 @@ MH_INLINE void ResearchMixScratchpad(mh_u64 *state, MH_GLOBAL mh_u64 *scratchpad
 
 
 __global__ void research_mix(mh_u64* states,mh_u64* scratchpad,unsigned count,unsigned begin,unsigned end) {
-    const unsigned id=blockIdx.x*MIX_HASHES+threadIdx.x/MIX_WIDTH;
-    if(id>=count) return; // Whole subgroups exit together.
+    // One thread per hash. MIX_WIDTH==1 so every thread owns its hash fully.
+    const unsigned id=blockIdx.x*MIX_HASHES+threadIdx.x;
+    if(id>=count) return;
     mh_u64 state[16];
     for(unsigned j=0;j<16;++j) state[j]=states[id*16+j];
     ResearchMixScratchpad(state,scratchpad,begin,end,count,id);
-    if(threadIdx.x%MIX_WIDTH==0) for(unsigned j=0;j<16;++j) states[id*16+j]=state[j];
+    for(unsigned j=0;j<16;++j) states[id*16+j]=state[j];
 }
 }
 
@@ -394,47 +395,52 @@ __device__ __forceinline__ void bind_round8(mh_u64& a,mh_u64& b,unsigned j,unsig
     bind_arx8(a,b,j,mask,false); bind_arx8(a,b,j,mask,true);
 }
 __global__ void research_bind(mh_u64* states,mh_u64* scratchpad,unsigned count,unsigned begin,unsigned end) {
-    const unsigned id=blockIdx.x,j=threadIdx.x&7;
-    if(id>=count) return;
-    const unsigned mask=0xffffffffu;
-    mh_u64 a=states[id*16+j],b=states[id*16+8+j];
-    if(begin==0) {
-        if(j==0) { a^=0xA0761D6478BD642FULL; b+=0xE7037ED1A0B428DBULL; }
-        bind_round8(a,b,j,mask);
+    // 4 hashes per block: each warp (32 threads) processes 1 hash using only
+    // lanes 0-7, exactly as the original 32-thread single-hash kernel did.
+    const unsigned warpId = threadIdx.x / 32;
+    const unsigned laneId = threadIdx.x % 32;
+    const unsigned j = laneId & 7;           // 0..7, same as original threadIdx.x&7
+    const unsigned id = blockIdx.x * 4 + warpId;
+    if(id >= count) return;
+    const unsigned mask = 0xffffffffu;
+    mh_u64 a = states[id*16+j], b = states[id*16+8+j];
+    if(begin == 0) {
+        if(j == 0) { a ^= 0xA0761D6478BD642FULL; b += 0xE7037ED1A0B428DBULL; }
+        bind_round8(a, b, j, mask);
     }
-    mh_u64* pad=scratchpad+mh_u64(id)*262144*8;
-    const unsigned r1=ROTATION_1[j],r2=ROTATION_2[j];
-    for(unsigned block=begin;block<end;++block) {
-        const mh_u64 seed=exchange<8>(a,0,mask)^mh_rotl(exchange<8>(a,7,mask),19)^exchange<8>(b,5,mask)^
-            pad[mh_u64(block)*64*8]^mh_rotl(pad[mh_u64(block)*64*8+7],31)^
-            (mh_u64(block)*0xBF58476D1CE4E5B9ULL)^0x8EBC6AF09C88C6E3ULL;
-        const unsigned previous=block==0?4095:block-1;
-        const unsigned reference=block==0?4095:unsigned(seed%mh_u64(block));
-        const unsigned rotation=(seed>>17)&63;
-        mh_u64 acc=0;
+    mh_u64* pad = scratchpad + mh_u64(id) * 262144 * 8;
+    const unsigned r1 = ROTATION_1[j], r2 = ROTATION_2[j];
+    for(unsigned block = begin; block < end; ++block) {
+        const mh_u64 seed = exchange<8>(a, 0, mask) ^ mh_rotl(exchange<8>(a, 7, mask), 19) ^ exchange<8>(b, 5, mask) ^
+            pad[mh_u64(block) * 64 * 8] ^ mh_rotl(pad[mh_u64(block) * 64 * 8 + 7], 31) ^
+            (mh_u64(block) * 0xBF58476D1CE4E5B9ULL) ^ 0x8EBC6AF09C88C6E3ULL;
+        const unsigned previous = block == 0 ? 4095 : block - 1;
+        const unsigned reference = block == 0 ? 4095 : unsigned(seed % mh_u64(block));
+        const unsigned rotation = (seed >> 17) & 63;
+        mh_u64 acc = 0;
         __syncwarp(mask);
-        for(unsigned line=threadIdx.x/8;line<64;line+=4) {
-            const mh_u64 current=pad[(mh_u64(block)*64+line)*8+j];
-            const mh_u64 prev=pad[(mh_u64(previous)*64+((line+63)&63))*8+((j+1)&7)];
-            const mh_u64 ref=pad[(mh_u64(reference)*64+((line+rotation)&63))*8+((j+3)&7)];
-            const unsigned index=(j+line)&15;
-            const mh_u64 lower=exchange<8>(a,index&7,mask),upper=exchange<8>(b,index&7,mask);
-            const mh_u64 word=index<8?lower:upper;
-            const mh_u64 tag=mh_u64(block)^(mh_u64(line)*0x9E3779B97F4A7C15ULL);
-            const mh_u64 bound=(current+prev)^mh_rotl(ref+word,r1)^mh_rotl(tag,r2);
-            pad[(mh_u64(block)*64+line)*8+j]=bound;
-            const mh_u64 next=exchange<8>(bound,(j+1)&7,mask);
-            acc^=bound+mh_rotl(next,r2);
+        for(unsigned line = laneId / 8; line < 64; line += 4) {   // was threadIdx.x/8
+            const mh_u64 current = pad[(mh_u64(block) * 64 + line) * 8 + j];
+            const mh_u64 prev = pad[(mh_u64(previous) * 64 + ((line + 63) & 63)) * 8 + ((j + 1) & 7)];
+            const mh_u64 ref = pad[(mh_u64(reference) * 64 + ((line + rotation) & 63)) * 8 + ((j + 3) & 7)];
+            const unsigned index = (j + line) & 15;
+            const mh_u64 lower = exchange<8>(a, index & 7, mask), upper = exchange<8>(b, index & 7, mask);
+            const mh_u64 word = index < 8 ? lower : upper;
+            const mh_u64 tag = mh_u64(block) ^ (mh_u64(line) * 0x9E3779B97F4A7C15ULL);
+            const mh_u64 bound = (current + prev) ^ mh_rotl(ref + word, r1) ^ mh_rotl(tag, r2);
+            pad[(mh_u64(block) * 64 + line) * 8 + j] = bound;
+            const mh_u64 next = exchange<8>(bound, (j + 1) & 7, mask);
+            acc ^= bound + mh_rotl(next, r2);
         }
         __syncwarp(mask);
-        acc^=exchange<32>(acc,threadIdx.x^8,mask);
-        acc^=exchange<32>(acc,threadIdx.x^16,mask);
-        const mh_u64 rotated=exchange<8>(acc,(j+3)&7,mask);
-        a^=acc+seed;
-        b+=mh_rotl(rotated,r1)^mh_u64(block);
-        if((block+1)%16==0) bind_round8(a,b,j,mask);
+        acc ^= exchange<32>(acc, laneId ^ 8, mask);   // was threadIdx.x^8
+        acc ^= exchange<32>(acc, laneId ^ 16, mask);  // was threadIdx.x^16
+        const mh_u64 rotated = exchange<8>(acc, (j + 3) & 7, mask);
+        a ^= acc + seed;
+        b += mh_rotl(rotated, r1) ^ mh_u64(block);
+        if((block + 1) % 16 == 0) bind_round8(a, b, j, mask);
     }
-    if(end==4096) bind_round8(a,b,j,mask);
-    if(threadIdx.x<8) { states[id*16+j]=a; states[id*16+j+8]=b; }
+    if(end == 4096) bind_round8(a, b, j, mask);
+    if(laneId < 8) { states[id*16+j] = a; states[id*16+j+8] = b; }  // was threadIdx.x<8
 }
 }

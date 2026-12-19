@@ -278,6 +278,7 @@ algos/hoohash/cuda_hoohashv110.o: algos/hoohash/cuda_hoohashv110.cu \
 
 algos/mercahash/cuda/mercahash.o: algos/mercahash/cuda/mercahash.cu \
 	algos/mercahash/cuda/mercahash_gpu_specialized.h algos/mercahash/cuda/mercahash_v2_kernels.cuh
+	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 -Xptxas -dlcm=ca -o $@ -c $<
 
 algos/hoohash/hoohash.o: algos/hoohash/hoohash.cu algos/hoohash/hoosat_ref.h
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 -o $@ -c $<

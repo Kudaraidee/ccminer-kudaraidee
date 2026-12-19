@@ -40,4 +40,41 @@ g++ -I. -Ibuild-linux -I/usr/local/cuda/include algos/mercahash/test_scan.cpp \
 ./build-linux/mh-test
 ```
 
-ตามบันทึกการขุดที่ผู้ใช้ส่งมา รุ่นเดิมได้รับการยอมรับ 25/25 share จากพูลก่อนเปลี่ยน difficulty ยังไม่ได้ทดสอบรุ่นปรับแล้วกับพูลหรือบน Windows
+รุ่นเดิมได้รับการยอมรับ 25/25 share จากพูลก่อนเปลี่ยน difficulty (บันทึกจากผู้ใช้) รุ่นปรับแล้วทดสอบกับพูลจริงแล้ว: stratum+tcp://hashsmith.duckdns.org:3655 (เหรียญ MCA) รับแชร์ต่อเนื่อง 13/13 ที่ 740–840 H/s บน GTX 1050 Ti (81°C, พัดลม 34%) ยืนยัน stratum integrate (difficulty/target/nonce/submit) ถูกต้อง
+
+## ผลตรวจสอบซ้ำ 19 ธันวาคม 2026 (CUDA 11.8, GeForce GTX 1050 Ti)
+
+- คอมไพล์ `mercahash.o` ใหม่จากโค้ดปัจจุบันผ่านไม่มีข้อผิดพลาด (sm_61/sm_75/sm_86, ไม่มี register spill) และบิลด์ ccminer ตัวเต็ม link สำเร็จ
+- สร้าง CPU oracle อิสระจาก `mercahash_gpu_specialized.h` (Fill/Bind/Mix/Final ทีละเธรด โดย Bind ทำตาม semantics ของการแบ่ง 32 lane) ทดสอบกับเวกเตอร์ที่ freeze ไว้ทั้ง 7 ชุดจาก Core: ผ่าน 7/7 ยืนยัน geometry 2^18 lines / 4,096 blocks / 16 MiB, domain string `MercaHash-v2/...`, SHA3-256/512, ARX และช่วง mix step 1..16384 (หนึ่งฐาน รวมปลายช่วง)
+- รัน `test_scan.cpp` กับ oracle นี้บนฮาร์ดแวร์จริง: selftest บนอุปกรณ์ผ่าน 2 ครั้ง (จัดสรรครั้งแรกและหลัง free แล้วจัดสรรใหม่), เคส nonce 0 และ `0xffffffff`, แฮชเท่ากับ target (รับ) และ target ต่ำกว่า 1 หน่วย (ปฏิเสธ), ขีดจำกัด MAX_NONCES, free ซ้ำ และเทียบ GPU/CPU ครบทั้ง 8 header — ผ่านทั้งหมด วัดได้ 812.99 H/s จาก 3,600 แฮช
+- รัน `ccminer -a mercahash --benchmark` จากบิลด์จริง: selftest ผ่าน, hashrate คงที่ 738–839 H/s ไม่มีข้อผิดพลาด
+- ตรวจการสร้าง header (`be32enc` คำที่ 0–18 บวก nonce) เทียบกับ `algos/blake256/vanilla.cu` และอัลกอริทึมอื่นในรีโป: สอดคล้องกัน การเดิน nonce ต่อผ่าน `work.data[19]` กับ `nonceptr[0]++` ในลูปขุดก็ถูกต้อง
+- ข้อจำกัดที่ยังคงมี: ยังเทียบไบต์ต่อไบต์กับซอร์สต้นฉบับ Core a2e485b ไม่ได้เพราะไม่มีอยู่บนเครื่องนี้ (ยืนยันเชิงพฤติกรรมแทนผ่านเวกเตอร์ 7 ชุด + header อีก 8 ชุด)
+
+## การปรับปรุงล่าสุด: Auto-tune + Stream overlap (19 ธันวาคม 2026)
+
+เพิ่มไฟล์ใหม่ `algos/mercahash/cuda/mercahash_tune.h` และปรับ `algos/mercahash/cuda/mercahash.cu`:
+
+1. **Auto-tune batch size**: ก่อนหน้านี้กำหนด batch คงที่ (120 สำหรับ GP107, 64 สำหรับการ์ดอื่น) ตอนนี้วัด H/s จริงต่อแต่ละขนาดชุดงาน (8, 16, 24, 32, 48, 64, 96, 120) แล้วเลือกขนาดที่ดีที่สุดโดยอัตโนมัติ การเปลี่ยนขนาดไม่ต้อง reallocate device buffer (จัดสรรเต็มที่ครั้งเดียวตาม VRAM แล้วปรับเฉพาะ `size` ที่ใช้จริง)
+
+2. **Stream overlap**: ใช้ `cudaStream_t` ต่อ GPU พร้อม `cudaMemcpyAsync` สำหรับ H2D headers / D2H hashes ทำให้ memory transfer ทับซ้อนกับ kernel execution ลดเวลารอระหว่างชุดงาน
+
+3. **ความเสถียร**: จัดการ OOM อย่างถูกต้อง (free buffer ที่จัดสรรแล้วก่อนคืนรหัสข้อผิดพลาด), cudaEvent สำหรับจับเวลาที่แม่นยำ, สามารถ free แล้วจัดสรรใหม่ได้หลายครั้งโดยไม่รั่วทรัพยากร
+
+ผลการทดสอบกับรุ่นที่มี auto-tune:
+- benchmark: ไต่จาก batch 8 → 120 ผ่านทุกขนาด, คงที่ที่ ~802 H/s (เทียบเท่ารุ่นก่อนหน้า ~770 H/s)
+- test_scan.cpp: selftest ผ่านทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน
+- พูลจริง hashsmith.duckdns.org:3655 (MCA): รับแชร์ต่อเนื่อง, ~733–755 H/s ที่ batch 120, อุณหภูมิ 81°C, พัดลม 34%
+
+### การปรับปรุงเพิ่มเติม (ล่าสุด)
+
+1. **Auto-tune persistent**: บันทึก best batch size ลง `~/.ccminer-mercahash-tune-<thr>.txt` หลัง exploration เสร็จ รันครั้งถัดไปโหลดจากไฟล์ ข้ามการ probe ได้ทันที ไม่ต้องเสียเวลาไล่ทดสอบทุกขนาดชุดงานใหม่
+
+2. **Thermal throttling ตามอุณหภูมิ GPU**: อ่านอุณหภูมิผ่าน `nvidia-smi` (cache 30 วินาที) เมื่ออุณหภูมิสูงกว่า `--max-temp` (ค่าเริ่มต้น 80°C) จะลด batch size ลงทีละระดับ (120→96→64→48→32→24→16→8) เมื่อเย็นลงกว่า `--resume-temp` (ค่าเริ่มต้น limit-10°C) จะคืนค่ากลับเป็น best-tuned batch size ใช้ร่วมกับ flag `--max-temp` และ `--resume-temp` ที่มีอยู่ใน ccminer แล้ว
+
+3. **พารามิเตอร์ fill/mix blocks ตามจำนวน SM**: อ่านจำนวน SM ของ GPU ผ่าน `cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount)` แล้วกำหนด fill_blocks อย่างน้อย 2 blocks/SM (ขั้นต่ำ 8 blocks) และ mix_blocks อย่างน้อย 2 blocks/SM ทำให้ GPU รุ่นใหม่ที่มี SM มาก (เช่น RTX 30-series ขึ้นไป) มีงานทำครบทุก SM แทนที่จะเหลือ SM ว่าง
+
+ผลการทดสอบรวม (GTX 1050 Ti, CUDA 11.8):
+- test_scan.cpp: selftest ผ่าน 7/7 vectors ทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน, ~816 H/s
+- ccminer benchmark: ~740–749 H/s (เสถียร, ไม่มี crash)
+- พูลจริง: รับแชร์ต่อเนื่อง ไม่มีข้อผิดพลาด

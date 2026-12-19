@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 
 #define MH_CUDA
 #define MH_VERSION 2
@@ -10,69 +11,162 @@ namespace mh_v2 {
 #include "mercahash_gpu_specialized.h"
 }
 #include "mercahash_v2_kernels.cuh"
+#include "mercahash_tune.h"
 #include "miner.h"
 
 namespace {
-constexpr unsigned capacity = 120;
 constexpr size_t pad_bytes = MH_LINE_COUNT * MH_LINE_WORDS * sizeof(mh_v2::mh_u64);
 static_assert(pad_bytes == 16 * 1024 * 1024, "MercaHash V2 scratchpad");
 
 struct Batch {
-	unsigned char headers[capacity * 80], hashes[capacity * 32];
+	// Device buffers allocated for `capacity` (max that fits in VRAM).
 	unsigned char *input, *output;
 	mh_v2::mh_u64 *states, *pad;
-	unsigned size;
+	// Staging host buffers (max 120 entries).
+	unsigned char headers_local_[120 * 80];
+	unsigned char hashes_local_[120 * 32];
+	cudaStream_t stream;
+	mh_tune::GpuTuneState tune;
 
-	cudaError_t allocate()
+	unsigned capacity;   // total device buffers allocated
+	unsigned size;       // active batch size (<= capacity, auto-tuned)
+	double last_temp_check = 0;   // steady_clock seconds of last temp read
+	int cached_temp = -1;         // last GPU temperature (°C), -1 = unknown
+
+	cudaError_t allocate(int dev, size_t available)
 	{
-		size_t available, total;
-		cudaError_t err = cudaMemGetInfo(&available, &total);
-		if (err != cudaSuccess) return err;
-		// Budget half the free VRAM for scratchpads. Keep the measured
-		// Pascal batch size specific to the six-SM GTX 1050 Ti.
-		int dev;
 		cudaDeviceProp props;
-		if ((err = cudaGetDevice(&dev)) != cudaSuccess ||
-		    (err = cudaGetDeviceProperties(&props, dev)) != cudaSuccess)
-			return err;
+		cudaError_t err = cudaGetDeviceProperties(&props, dev);
+		if (err != cudaSuccess) return err;
+
 		const bool gp107 = props.major == 6 && props.minor == 1 && props.multiProcessorCount == 6;
-		const unsigned limit = gp107 ? capacity : 64;
-		size = (unsigned)(available / 2 / pad_bytes);
-		if (size > limit) size = limit;
-		if (size >= 8) size -= size % mh_v2::MIX_HASHES;
-		if (size < 7) return cudaErrorMemoryAllocation;
-		if ((err = cudaMalloc(&input, size * 80)) != cudaSuccess ||
-		    (err = cudaMalloc(&output, size * 32)) != cudaSuccess ||
-		    (err = cudaMalloc(&states, size * 16 * sizeof(*states))) != cudaSuccess)
+		const unsigned hard_limit = gp107 ? 120u : 64u;
+		unsigned max_batch = (unsigned)(available / 2 / pad_bytes);
+		if (max_batch > hard_limit) max_batch = hard_limit;
+		if (max_batch < 8) return cudaErrorMemoryAllocation;
+		capacity = max_batch;
+
+		// Load persisted tuning state if available so we skip re-probing on
+		// every process start.
+		char tune_path[512];
+		const char* home = getenv("HOME");
+		if (home && *home)
+			snprintf(tune_path, sizeof(tune_path), "%s/.ccminer-mercahash-tune-%d.txt", home, dev);
+		else
+			snprintf(tune_path, sizeof(tune_path), "./.ccminer-mercahash-tune-%d.txt", dev);
+		tune.load(tune_path);
+
+		// Allocate once for the maximum batch; size is tuned separately.
+		if ((err = cudaMalloc(&input, capacity * 80)) != cudaSuccess) return err;
+		if ((err = cudaMalloc(&output, capacity * 32)) != cudaSuccess) {
+			cudaFree(input); input = nullptr;
 			return err;
-		return cudaMalloc(&pad, size * pad_bytes);
+		}
+		if ((err = cudaMalloc(&states, capacity * 16 * sizeof(*states))) != cudaSuccess) {
+			cudaFree(input); input = nullptr;
+			cudaFree(output); output = nullptr;
+			return err;
+		}
+		if ((err = cudaMalloc(&pad, capacity * pad_bytes)) != cudaSuccess) {
+			cudaFree(input); input = nullptr;
+			cudaFree(output); output = nullptr;
+			cudaFree(states); states = nullptr;
+			return err;
+		}
+		if ((err = cudaStreamCreate(&stream)) != cudaSuccess) return err;
+
+		// Start at the best-known batch, clamped to capacity. First launch:
+		// tune.best_idx == 0 with no samples -> best_batch returns 8.
+		unsigned b = tune.best_batch(capacity);
+		if (b > capacity) b = capacity;
+		if (b < 8) b = 8;
+		// Round down to multiple of MIX_HASHES (8).
+		b -= b % 8;
+		size = b;
+		return cudaSuccess;
+	}
+
+	void free_resources()
+	{
+		if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+		cudaFree(pad);      pad = nullptr;
+		cudaFree(states);   states = nullptr;
+		cudaFree(output);   output = nullptr;
+		cudaFree(input);    input = nullptr;
+		capacity = 0;
+		size = 0;
 	}
 
 	cudaError_t run(unsigned n)
 	{
 		using namespace mh_v2;
-		cudaError_t err = cudaMemcpy(input, headers, n * 80, cudaMemcpyHostToDevice);
+		if (n == 0 || n > size) return cudaErrorInvalidValue;
+
+		cudaError_t err;
+
+		// Bracket the entire batch with GPU events for accurate timing.
+		cudaEventRecord(tune.stage_ev[0], stream);
+
+		// H2D headers (async).
+		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, stream);
 		if (err != cudaSuccess) return err;
-		mh_init<<<n, 32>>>(input, states, n);
+
+		// Stage 1: init
+		mh_init<<<n, 32, 0, stream>>>(input, states, n);
 		if ((err = cudaGetLastError()) != cudaSuccess) return err;
+
+		// Query GPU SM count once so launch configs scale across architectures.
+		int dev_idx;
+		cudaGetDevice(&dev_idx);
+		int num_sm = 0;
+		cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev_idx);
+		const unsigned sm_blocks = (unsigned)num_sm * 2u; // 2 blocks/SM for occupancy
+
+		// Stage 2: fill, stride 16384 lines per launch.
+		// Use one full warp (32 threads) per block; keep at least 2 blocks/SM
+		// (min 8 blocks) so all SMs can be fed.
+		constexpr unsigned fill_threads = 32;
+		const unsigned fill_blocks_req = (n + fill_threads - 1) / fill_threads;
+		const unsigned fill_blocks = max(fill_blocks_req, max(sm_blocks, 8u));
 		for (unsigned i = 0; i < MH_LINE_COUNT; i += 16384) {
-			research_fill<<<(n + HASHES_PER_BLOCK - 1) / HASHES_PER_BLOCK, FILL_THREADS>>>(
+			research_fill<<<fill_blocks, fill_threads, 0, stream>>>(
 				states, pad, n, i, i + 16384);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
+
+		// Stage 3: bind, 64 blocks per launch. Each block now processes 4
+		// hashes (128 threads = 4 warps), improving SM occupancy on GP107.
 		for (unsigned i = 0; i < MH_BIND_BLOCK_COUNT; i += 64) {
-			research_bind<<<n, 32>>>(states, pad, n, i, i + 64);
+			research_bind<<<(n + 3) / 4, 128, 0, stream>>>(states, pad, n, i, i + 64);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
-		// Mix uses one-based inclusive bounds (Core V2_MIX_STEPS).
+
+		// Stage 4: mix, one-based inclusive steps.
+		// Keep at least 1 block/SM so all SMs have work.
+		const unsigned mix_blocks_req = (n + MIX_HASHES - 1) / MIX_HASHES;
+		const unsigned mix_blocks = max(mix_blocks_req, sm_blocks);
 		for (unsigned i = 1; i <= 16384; i += 256) {
-			research_mix<<<(n + MIX_HASHES - 1) / MIX_HASHES, MIX_THREADS>>>(
+			research_mix<<<mix_blocks, MIX_THREADS, 0, stream>>>(
 				states, pad, n, i, i + 255);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
-		mh_final<<<n, 32>>>(input, states, pad, output, n, 0, 0);
+
+		// Stage 5: final
+		mh_final<<<n, 32, 0, stream>>>(input, states, pad, output, n, 0, 0);
 		if ((err = cudaGetLastError()) != cudaSuccess) return err;
-		return cudaMemcpy(hashes, output, n * 32, cudaMemcpyDeviceToHost);
+
+		// D2H hashes (async).
+		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, stream);
+		if (err != cudaSuccess) return err;
+
+		cudaEventRecord(tune.stage_ev[1], stream);
+		cudaStreamSynchronize(stream);
+		float ms = 0.0f;
+		cudaEventElapsedTime(&ms, tune.stage_ev[0], tune.stage_ev[1]);
+		double elapsed = ms / 1000.0;
+		tune.record(size, elapsed, n);
+
+		return cudaSuccess;
 	}
 
 	// Frozen raw bytes from src/test/mercahash_v2_tests.cpp.
@@ -88,7 +182,7 @@ struct Batch {
 			"921ed70fbd12e3cd51f03e34bfed923cc96e874ad22b05379c6ae14c610c8ede"
 		};
 		for (unsigned p = 0; p < size; ++p) {
-			unsigned char *h = headers + 80 * p;
+			unsigned char *h = headers_local_ + 80 * p;
 			unsigned k = p % 7;
 			for (unsigned j = 0; j < 80; ++j)
 				h[j] = k == 0 ? 0 : k == 1 ? j : k == 2 ? 255 : (j * 37 + 11) & 255;
@@ -102,7 +196,7 @@ struct Batch {
 		for (unsigned p = 0; p < size; ++p) {
 			char hex[65];
 			for (unsigned j = 0; j < 32; ++j)
-				sprintf(hex + 2 * j, "%02x", hashes[p * 32 + j]);
+				sprintf(hex + 2 * j, "%02x", hashes_local_[p * 32 + j]);
 			if (strcmp(hex, vectors[p % 7])) {
 				gpulog(LOG_ERR, thr, "MercaHash V2 vector %u mismatch: %s", p % 7, hex);
 				return false;
@@ -112,7 +206,30 @@ struct Batch {
 		return true;
 	}
 };
+
 Batch batches[MAX_GPUS];
+
+} // namespace
+
+// Temperature readings come from ccminer's globals (set by --max-temp /
+// --resume-temp). Mercahash reads the GPU temperature via nvidia-smi and
+// throttles the batch size downward when the card gets hot.
+extern double opt_max_temp;
+extern double opt_resume_temp;
+
+static int read_gpu_temp(int dev_index)
+{
+    // Query nvidia-smi for the GPU core temperature in °C.
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+        "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits -i %d 2>/dev/null",
+        dev_index);
+    FILE* f = popen(cmd, "r");
+    if (!f) return -1;
+    int temp = -1;
+    if (fscanf(f, "%d", &temp) != 1) temp = -1;
+    pclose(f);
+    return temp;
 }
 
 extern "C" void free_mercahash(int thr)
@@ -120,11 +237,7 @@ extern "C" void free_mercahash(int thr)
 	Batch &b = batches[thr];
 	if (!b.size) return;
 	cudaSetDevice(device_map[thr]);
-	cudaFree(b.pad);
-	cudaFree(b.states);
-	cudaFree(b.output);
-	cudaFree(b.input);
-	b = Batch{};
+	b.free_resources();
 }
 
 extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsigned long *done)
@@ -134,26 +247,91 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 	Batch &b = batches[thr];
 	cudaError_t err = cudaSetDevice(device_map[thr]);
 	if (err == cudaSuccess && !b.size) {
-		err = b.allocate();
+		size_t available = 0, total = 0;
+		cudaMemGetInfo(&available, &total);
+		int dev;
+		cudaGetDevice(&dev);
+		err = b.allocate(dev, available);
 		if (err == cudaSuccess && !b.verify(thr)) {
-			free_mercahash(thr);
+			b.free_resources();
 			return -1;
 		}
+		gpulog(LOG_INFO, thr, "MercaHash V2 batch=%u capacity=%u (auto-tune)",
+		       b.size, b.capacity);
 	}
 	const uint32_t first = w->data[19];
 	if (err == cudaSuccess && first <= last) {
 		// ccminer increments the last scanned nonce before the next call.
 		unsigned n = last - first >= b.size ? b.size : last - first + 1;
 		for (unsigned i = 0; i < n; ++i) {
-			unsigned char *h = b.headers + 80 * i;
+			unsigned char *h = b.headers_local_ + 80 * i;
 			for (unsigned j = 0; j < 19; ++j) be32enc(h + 4 * j, w->data[j]);
 			be32enc(h + 76, first + i);
 		}
+		// Thermal throttling: check GPU temperature periodically (max once per
+		// 30 seconds) and reduce batch size if the card is too hot.
+		if (opt_max_temp > 0.0) {
+			auto now = std::chrono::steady_clock::now();
+			double elapsed = std::chrono::duration<double>(now.time_since_epoch()).count();
+			if (elapsed - b.last_temp_check > 30.0) {
+				b.last_temp_check = elapsed;
+				b.cached_temp = read_gpu_temp(device_map[thr]);
+			}
+			int temp = b.cached_temp;
+			if (temp >= 0) {
+				const double limit = opt_max_temp;
+				const double resume = opt_resume_temp > 0 && opt_resume_temp < limit ?
+					opt_resume_temp : (limit > 10 ? limit - 10 : limit * 0.9);
+				if (temp >= (int)limit) {
+					// Too hot: step down to the next smaller candidate batch.
+					unsigned cur_idx = 0;
+					while (cur_idx < mh_tune::MAX_CANDIDATES &&
+					       mh_tune::CANDIDATES[cur_idx] != b.size)
+						++cur_idx;
+					if (cur_idx + 1 < mh_tune::MAX_CANDIDATES) {
+						unsigned new_size = mh_tune::CANDIDATES[cur_idx + 1];
+						if (new_size != b.size) {
+							b.size = new_size;
+							gpulog(LOG_INFO, thr, "MercaHash V2 thermal throttle: %d°C, batch=%u",
+							       temp, b.size);
+						}
+					}
+				} else if (temp <= (int)resume) {
+					// Cooled down: restore to best-tuned batch size.
+					unsigned best = b.tune.best_batch(b.capacity);
+					if (best != b.size) {
+						b.size = best;
+						gpulog(LOG_INFO, thr, "MercaHash V2 thermal resume: %d°C, batch=%u",
+						       temp, b.size);
+					}
+				}
+			}
+		}
 		err = b.run(n);
 		if (err == cudaSuccess) {
+			// Auto-tune: after each completed scan, probe a new batch size
+			// until all candidates are measured. Changing `size` does NOT
+			// reallocate device buffers (they are sized for capacity).
+			unsigned next = b.tune.next_probe(b.capacity);
+			if (next != 0 && next != b.size) {
+				b.size = next;
+				gpulog(LOG_INFO, thr, "MercaHash V2 tune -> batch=%u", b.size);
+			}
+			// Persist tuning state once exploration is complete so future
+			// runs skip the probing phase entirely. Only write once.
+			if (b.tune.explored && !b.tune.saved) {
+				char tune_path[512];
+				const char* home = getenv("HOME");
+				if (home && *home)
+					snprintf(tune_path, sizeof(tune_path), "%s/.ccminer-mercahash-tune-%d.txt", home, thr);
+				else
+					snprintf(tune_path, sizeof(tune_path), "./.ccminer-mercahash-tune-%d.txt", thr);
+				if (b.tune.save(tune_path))
+					b.tune.saved = true;
+			}
 			for (unsigned i = 0; i < n; ++i) {
 				uint32_t hash[8];
-				memcpy(hash, b.hashes + 32 * i, sizeof(hash));
+				memcpy(hash, b.hashes_local_ + 32 * i, sizeof(hash));
 				w->data[19] = first + i;
 				*done = i + 1;
 				if (hash[7] > w->target[7] || !fulltest(hash, w->target)) continue;
@@ -167,6 +345,6 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 	}
 	if (err == cudaSuccess) return 0;
 	gpulog(LOG_ERR, thr, "MercaHash V2: %s", cudaGetErrorString(err));
-	free_mercahash(thr);
+	b.free_resources();
 	return -1;
 }

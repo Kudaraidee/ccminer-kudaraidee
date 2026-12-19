@@ -9,6 +9,10 @@
 #ifdef NDEBUG
 #error This test requires assertions
 #endif
+// opt_max_temp / opt_resume_temp are defined in ccminer.cpp; provide defaults
+// here so test_scan can link standalone (thermal throttling disabled).
+double opt_max_temp = 0.0;
+double opt_resume_temp = 0.0;
 static unsigned char expected[32];
 static bool compare;
 short device_map[MAX_GPUS];
