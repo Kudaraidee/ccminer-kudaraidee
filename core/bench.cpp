@@ -122,6 +122,7 @@ void algo_free_all(int thr_id)
 	free_skydoge(thr_id);
 	free_hoohash(thr_id);
 	free_hoosat(thr_id);
+	free_mercahash(thr_id);
 	free_ghostrider(thr_id);
 	free_mike(thr_id);
 	free_flex(thr_id);

@@ -332,6 +332,7 @@ Options:\n\
 			homescrypt	HomeScrypt v1.2 (Lumenite)\n\
 			hoohash		HoohashV110 (PEPEPOW)\n\
 			hoosat		HoohashV110 (Hoosat HTN), alias htn\n\
+			mercahash	MercaHash V2 (Mercatura)\n\
 			hsr		Hshare / HSR (X13 SM3)\n\
 			jackpot		JHA v8\n\
 			jha		JHA (Jackpothash)\n\
@@ -1434,6 +1435,11 @@ static bool submit_upstream_work(CURL *curl, struct work *work)
 		}
 
 		switch (opt_algo) {
+		case ALGO_MERCAHASH:
+			// Standard Stratum reverses the BE-encoded header nonce on submit.
+			le32enc(&ntime, work->data[17]);
+			le32enc(&nonce, work->data[19]);
+			break;
 		case ALGO_BLAKE:
 		case ALGO_BLAKECOIN:
 		case ALGO_BLAKE2S:
@@ -2563,6 +2569,7 @@ header_done:
 			work->targetdiff = target_to_diff(work->target);
 			break;
 		case ALGO_SHA3D:
+		case ALGO_MERCAHASH:
 		default:
 			work_set_target(work, sctx->job.diff / opt_difficulty);
 	}
@@ -3329,6 +3336,7 @@ static void *miner_thread(void *userdata)
 			case ALGO_CRYPTONIGHT:
 			case ALGO_SCRYPT_JANE:
 			case ALGO_HOMESCRYPT:  // 16 MB scratchpad per hash
+			case ALGO_MERCAHASH:
 			case ALGO_LYRA2Z330:  // ~7.7 MB matrix per hash, so VRAM caps it at a few kH/s
 				minmax = 0x1000;
 				break;
@@ -3588,6 +3596,15 @@ static void *miner_thread(void *userdata)
 			break;
 		case ALGO_HOOSAT:
 			rc = scanhash_hoosat(thr_id, &work, max_nonce, &hashes_done);
+			break;
+		case ALGO_MERCAHASH:
+			rc = scanhash_mercahash(thr_id, &work, max_nonce, &hashes_done);
+			if (rc < 0) {
+				free_mercahash(thr_id);
+				proper_exit(EXIT_FAILURE);
+				goto out;
+			}
+			max_nonce = work.data[19];
 			break;
 		case ALGO_SHA3D:
 			rc = scanhash_sha3d(thr_id, &work, max_nonce, &hashes_done);

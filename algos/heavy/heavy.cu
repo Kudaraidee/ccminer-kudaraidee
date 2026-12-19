@@ -3,7 +3,7 @@
 // exposes it; 11.8 happens not to.
 #define WIN32_LEAN_AND_MEAN
 #include <stdio.h>
-#include <openssl/sha.h>
+#include <openssl/evp.h>
 #include <cuda.h>
 #include <map>
 
@@ -385,7 +385,6 @@ void heavycoin_hash(uchar* output, const uchar* input, int len)
 	uint32_t hash4[16];
 	uint32_t hash5[16];
 	uint32_t *final;
-	SHA256_CTX ctx;
 	sph_keccak512_context keccakCtx;
 	sph_groestl512_context groestlCtx;
 	sph_blake512_context blakeCtx;
@@ -399,10 +398,16 @@ void heavycoin_hash(uchar* output, const uchar* input, int len)
 	 *
 	 * N.B. '+' is concatenation.
 	 */
-	SHA256_Init(&ctx);
-	SHA256_Update(&ctx, input, len);
-	SHA256_Update(&ctx, hash1, sizeof(hash1));
-	SHA256_Final(hash2, &ctx);
+	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+	bool ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+		EVP_DigestUpdate(ctx, input, len) == 1 &&
+		EVP_DigestUpdate(ctx, hash1, sizeof(hash1)) == 1 &&
+		EVP_DigestFinal_ex(ctx, hash2, NULL) == 1;
+	EVP_MD_CTX_free(ctx);
+	if (!ok) {
+		applog(LOG_ERR, "Heavycoin SHA256 failed");
+		abort();
+	}
 
 	/* Additional security: Do not rely on a single cryptographic hash
 	 * function.  Instead, combine the outputs of 4 of the most secure

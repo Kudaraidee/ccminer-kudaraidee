@@ -452,6 +452,7 @@
       <AdditionalOptions>--fmad=false --prec-div=true --prec-sqrt=true --ftz=false -allow-unsupported-compiler --Wno-deprecated-gpu-targets %(AdditionalOptions)</AdditionalOptions>
     </CudaCompile>
     <CudaCompile Include="algos\hoohash\hoohash.cu" />
+    <CudaCompile Include="algos\mercahash\cuda\mercahash.cu" />
     <CudaCompile Include="algos\evohash\evohash.cu" />
     <CudaCompile Include="algos\ghostrider\ghostrider.cu" />
     <CudaCompile Include="algos\mike\mike.cu" />

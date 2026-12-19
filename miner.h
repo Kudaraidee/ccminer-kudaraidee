@@ -398,6 +398,8 @@ extern int scanhash_xhash(int thr_id, struct work* work, unsigned long *hashes_d
 extern void free_xhash(int thr_id);
 extern int scanhash_hoosat(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_hoosat(int thr_id);
+extern int scanhash_mercahash(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
+extern void free_mercahash(int thr_id);
 extern int scanhash_meowpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
 extern void free_meowpow(int thr_id);
 extern int scanhash_evrprogpow(int thr_id, struct work* work, uint32_t max_nonce, unsigned long *hashes_done);
