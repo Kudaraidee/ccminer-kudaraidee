@@ -134,10 +134,10 @@ struct Batch {
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
-		// Stage 3: bind, 64 blocks per launch. Each block now processes 4
-		// hashes (128 threads = 4 warps), improving SM occupancy on GP107.
+		// Stage 3: bind, 64 blocks per launch. Each block now processes 8
+		// hashes (256 threads = 8 warps), improving SM occupancy on GP107.
 		for (unsigned i = 0; i < MH_BIND_BLOCK_COUNT; i += 64) {
-			research_bind<<<(n + 3) / 4, 128, 0, stream>>>(states, pad, n, i, i + 64);
+			research_bind<<<(n + 7) / 8, 256, 0, stream>>>(states, pad, n, i, i + 64);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
