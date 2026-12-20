@@ -75,8 +75,8 @@ g++ -I. -Ibuild-linux -I/usr/local/cuda/include algos/mercahash/test_scan.cpp \
 3. **พารามิเตอร์ fill/mix blocks ตามจำนวน SM**: อ่านจำนวน SM ของ GPU ผ่าน `cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount)` แล้วกำหนด fill_blocks อย่างน้อย 2 blocks/SM (ขั้นต่ำ 8 blocks) และ mix_blocks อย่างน้อย 2 blocks/SM ทำให้ GPU รุ่นใหม่ที่มี SM มาก (เช่น RTX 30-series ขึ้นไป) มีงานทำครบทุก SM แทนที่จะเหลือ SM ว่าง
 
 ผลการทดสอบรวม (GTX 1050 Ti, CUDA 11.8):
-- test_scan.cpp: selftest ผ่าน 7/7 vectors ทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน, ~785 H/s
-- ccminer benchmark: ~733–752 H/s (เสถียร, ไม่มี crash)
+- test_scan.cpp: selftest ผ่าน 7/7 vectors ทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน, ~853 H/s
+- ccminer benchmark: ~770–834 H/s (เฉลี่ย ~790 H/s, เสถียร, ไม่มี crash)
 - พูลจริง hashsmith.duckdns.org:3655 (MCA): รับแชร์ต่อเนื่อง 6/6 ที่ ~727–790 H/s
 
 ### เฟสที่ 2: Memory Access & Cache Optimization (ล่าสุด)
@@ -90,3 +90,28 @@ g++ -I. -Ibuild-linux -I/usr/local/cuda/include algos/mercahash/test_scan.cpp \
 SASS ยืนยันว่า `__ldg()` ทำงานจริง (`LDG.E.64.STRONG.SM`) ประสิทธิภาพเพิ่มขึ้นจาก ~200–240 H/s เป็น ~733–752 H/s บน GTX 1050 Ti (ประมาณ 3.5 เท่า) โดยไม่เปลี่ยนค่า hash (test vectors 7/7 + header comparisons 8/8 ผ่านทั้งหมด)
 
 หมายเหตุ: SASS แสดง `LDG.E.64` / `STG.E.64` แทนที่จะเป็น `LDG.E.128` / `STG.E.128` — compiler แยก 128-bit เป็นสอง 64-bit transaction เนื่องจาก address alignment หรือ optimization เลือกของ compiler แต่ `__ldg()` read-only cache ทำงานแล้วและให้ผลประสิทธิภาพที่ดี
+
+### เฟสที่ 3: Bind stage 8 hashes/block (256 threads)
+
+แก้ไข `algos/mercahash/cuda/mercahash_v2_kernels.cuh`:
+
+- `research_bind`: แต่ละ block ประมวลผล 8 hashes (256 threads = 8 warps) แทนที่จะเป็น 4 hashes (128 threads = 4 warps) ลด kernel launch overhead และเพิ่ม SM occupancy บน GP107
+
+ทดสอบกับ 16 hashes/block (512 threads) แล้วพบว่าช้าลงเนื่องจาก register pressure สูงขึ้น (78 regs × 512 threads ≈ 39,936 regs/block ใกล้เพดาน 65,536 ของ GTX 1050 Ti) occupancy ตกลงเหลือ 25% ประสิทธิภาพแย่ลงและผันผวนมากขึ้น (~687–785 H/s vs ~750–800 H/s) จึงยังคงใช้ 8 hashes/block ต่อไป
+
+### เฟสที่ 4: Multi-stream pipeline
+
+แก้ไข `algos/mercahash/cuda/mercahash.cu`:
+
+- `Batch`: ใช้ 2 CUDA streams ต่อ GPU (`streams[0]`/`streams[1]`) แทนที่จะเป็น stream เดียว
+- `scanhash_mercahash()`: สลับ stream แต่ละ batch (`stream_idx = 1 - stream_idx`) เพื่อ overlap H2D/kernel/D2H ข้าม batch ติดกันตามที่ ccminer loop อนุญาต
+
+หมายเหตุ: ประโยชน์จำกัด (~5%) เนื่องจาก ccminer loop รอผลจาก `scanhash_mercahash` ก่อนจึงเรียกครั้งถัดไป ทำให้ overlap ข้าม batch มีจำกัด ประโยชน์หลักคือ overlap ภายใน batch เดียวกัน
+
+### เฟสที่ 5: Bind stage __ldg() read-only cache
+
+แก้ไข `algos/mercahash/cuda/mercahash_v2_kernels.cuh`:
+
+- `research_bind`: ใช้ `__ldg()` สำหรับ scratchpad reads (seed line, current line, prev line, ref line) ผ่าน read-only data cache pointer `pad_ro` เทียบเท่ากับ `ReadLine()` ที่ปรับในเฟสที่ 2
+
+ประสิทธิภาพเพิ่มขึ้นประมาณ 5–8% (~760 → ~780 H/s) test vectors 7/7 + header comparisons 8/8 ผ่านทั้งหมด
