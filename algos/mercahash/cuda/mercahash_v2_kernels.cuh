@@ -409,10 +409,11 @@ __global__ void research_bind(mh_u64* states,mh_u64* scratchpad,unsigned count,u
         bind_round8(a, b, j, mask);
     }
     mh_u64* pad = scratchpad + mh_u64(id) * 262144 * 8;
+    const mh_u64* pad_ro = pad;  // read-only pointer for __ldg() cache
     const unsigned r1 = ROTATION_1[j], r2 = ROTATION_2[j];
     for(unsigned block = begin; block < end; ++block) {
         const mh_u64 seed = exchange<8>(a, 0, mask) ^ mh_rotl(exchange<8>(a, 7, mask), 19) ^ exchange<8>(b, 5, mask) ^
-            pad[mh_u64(block) * 64 * 8] ^ mh_rotl(pad[mh_u64(block) * 64 * 8 + 7], 31) ^
+            __ldg(&pad_ro[mh_u64(block) * 64 * 8]) ^ mh_rotl(__ldg(&pad_ro[mh_u64(block) * 64 * 8 + 7]), 31) ^
             (mh_u64(block) * 0xBF58476D1CE4E5B9ULL) ^ 0x8EBC6AF09C88C6E3ULL;
         const unsigned previous = block == 0 ? 4095 : block - 1;
         const unsigned reference = block == 0 ? 4095 : unsigned(seed % mh_u64(block));
@@ -420,9 +421,9 @@ __global__ void research_bind(mh_u64* states,mh_u64* scratchpad,unsigned count,u
         mh_u64 acc = 0;
         __syncwarp(mask);
         for(unsigned line = laneId / 8; line < 64; line += 4) {   // was threadIdx.x/8
-            const mh_u64 current = pad[(mh_u64(block) * 64 + line) * 8 + j];
-            const mh_u64 prev = pad[(mh_u64(previous) * 64 + ((line + 63) & 63)) * 8 + ((j + 1) & 7)];
-            const mh_u64 ref = pad[(mh_u64(reference) * 64 + ((line + rotation) & 63)) * 8 + ((j + 3) & 7)];
+            const mh_u64 current = __ldg(&pad_ro[(mh_u64(block) * 64 + line) * 8 + j]);
+            const mh_u64 prev = __ldg(&pad_ro[(mh_u64(previous) * 64 + ((line + 63) & 63)) * 8 + ((j + 1) & 7)]);
+            const mh_u64 ref = __ldg(&pad_ro[(mh_u64(reference) * 64 + ((line + rotation) & 63)) * 8 + ((j + 3) & 7)]);
             const unsigned index = (j + line) & 15;
             const mh_u64 lower = exchange<8>(a, index & 7, mask), upper = exchange<8>(b, index & 7, mask);
             const mh_u64 word = index < 8 ? lower : upper;
