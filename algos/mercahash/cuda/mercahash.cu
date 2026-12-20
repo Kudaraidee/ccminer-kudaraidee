@@ -25,7 +25,8 @@ struct Batch {
 	// Staging host buffers (max 120 entries).
 	unsigned char headers_local_[120 * 80];
 	unsigned char hashes_local_[120 * 32];
-	cudaStream_t stream;
+	cudaStream_t streams[2];  // dual streams for H2D/kernel/D2H overlap
+	int stream_idx = 0;       // alternates 0/1 on each scanhash call
 	mh_tune::GpuTuneState tune;
 
 	unsigned capacity;   // total device buffers allocated
@@ -73,7 +74,8 @@ struct Batch {
 			cudaFree(states); states = nullptr;
 			return err;
 		}
-		if ((err = cudaStreamCreate(&stream)) != cudaSuccess) return err;
+		if ((err = cudaStreamCreate(&streams[0])) != cudaSuccess) return err;
+		if ((err = cudaStreamCreate(&streams[1])) != cudaSuccess) return err;
 
 		// Start at the best-known batch, clamped to capacity. First launch:
 		// tune.best_idx == 0 with no samples -> best_batch returns 8.
@@ -88,16 +90,18 @@ struct Batch {
 
 	void free_resources()
 	{
-		if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+		if (streams[0]) { cudaStreamDestroy(streams[0]); streams[0] = nullptr; }
+		if (streams[1]) { cudaStreamDestroy(streams[1]); streams[1] = nullptr; }
 		cudaFree(pad);      pad = nullptr;
 		cudaFree(states);   states = nullptr;
 		cudaFree(output);   output = nullptr;
 		cudaFree(input);    input = nullptr;
 		capacity = 0;
 		size = 0;
+		stream_idx = 0;
 	}
 
-	cudaError_t run(unsigned n)
+	cudaError_t run(unsigned n, int thr, cudaStream_t st)
 	{
 		using namespace mh_v2;
 		if (n == 0 || n > size) return cudaErrorInvalidValue;
@@ -105,14 +109,14 @@ struct Batch {
 		cudaError_t err;
 
 		// Bracket the entire batch with GPU events for accurate timing.
-		cudaEventRecord(tune.stage_ev[0], stream);
+		cudaEventRecord(tune.stage_ev[0], st);
 
 		// H2D headers (async).
-		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, stream);
+		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, st);
 		if (err != cudaSuccess) return err;
 
 		// Stage 1: init
-		mh_init<<<n, 32, 0, stream>>>(input, states, n);
+		mh_init<<<n, 32, 0, st>>>(input, states, n);
 		if ((err = cudaGetLastError()) != cudaSuccess) return err;
 
 		// Query GPU SM count once so launch configs scale across architectures.
@@ -129,7 +133,7 @@ struct Batch {
 		const unsigned fill_blocks_req = (n + fill_threads - 1) / fill_threads;
 		const unsigned fill_blocks = max(fill_blocks_req, max(sm_blocks, 8u));
 		for (unsigned i = 0; i < MH_LINE_COUNT; i += 16384) {
-			research_fill<<<fill_blocks, fill_threads, 0, stream>>>(
+			research_fill<<<fill_blocks, fill_threads, 0, st>>>(
 				states, pad, n, i, i + 16384);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
@@ -137,7 +141,7 @@ struct Batch {
 		// Stage 3: bind, 64 blocks per launch. Each block now processes 8
 		// hashes (256 threads = 8 warps), improving SM occupancy on GP107.
 		for (unsigned i = 0; i < MH_BIND_BLOCK_COUNT; i += 64) {
-			research_bind<<<(n + 7) / 8, 256, 0, stream>>>(states, pad, n, i, i + 64);
+			research_bind<<<(n + 7) / 8, 256, 0, st>>>(states, pad, n, i, i + 64);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
@@ -146,21 +150,21 @@ struct Batch {
 		const unsigned mix_blocks_req = (n + MIX_HASHES - 1) / MIX_HASHES;
 		const unsigned mix_blocks = max(mix_blocks_req, sm_blocks);
 		for (unsigned i = 1; i <= 16384; i += 256) {
-			research_mix<<<mix_blocks, MIX_THREADS, 0, stream>>>(
+			research_mix<<<mix_blocks, MIX_THREADS, 0, st>>>(
 				states, pad, n, i, i + 255);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
 		// Stage 5: final
-		mh_final<<<n, 32, 0, stream>>>(input, states, pad, output, n, 0, 0);
+		mh_final<<<n, 32, 0, st>>>(input, states, pad, output, n, 0, 0);
 		if ((err = cudaGetLastError()) != cudaSuccess) return err;
 
 		// D2H hashes (async).
-		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, stream);
+		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, st);
 		if (err != cudaSuccess) return err;
 
-		cudaEventRecord(tune.stage_ev[1], stream);
-		cudaStreamSynchronize(stream);
+		cudaEventRecord(tune.stage_ev[1], st);
+		cudaStreamSynchronize(st);
 		float ms = 0.0f;
 		cudaEventElapsedTime(&ms, tune.stage_ev[0], tune.stage_ev[1]);
 		double elapsed = ms / 1000.0;
@@ -188,7 +192,9 @@ struct Batch {
 				h[j] = k == 0 ? 0 : k == 1 ? j : k == 2 ? 255 : (j * 37 + 11) & 255;
 			if (k >= 4) le32enc(h + 76, k - 3);
 		}
-		cudaError_t err = run(size);
+		cudaStream_t st = streams[stream_idx];
+		stream_idx = 1 - stream_idx;
+		cudaError_t err = run(size, thr, st);
 		if (err != cudaSuccess) {
 			gpulog(LOG_ERR, thr, "MercaHash V2 selftest: %s", cudaGetErrorString(err));
 			return false;
@@ -307,7 +313,9 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 				}
 			}
 		}
-		err = b.run(n);
+		cudaStream_t st = b.streams[b.stream_idx];
+		b.stream_idx = 1 - b.stream_idx;
+		err = b.run(n, thr, st);
 		if (err == cudaSuccess) {
 			// Auto-tune: after each completed scan, probe a new batch size
 			// until all candidates are measured. Changing `size` does NOT
