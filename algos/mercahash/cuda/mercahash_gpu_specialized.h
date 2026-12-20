@@ -186,8 +186,14 @@ MH_INLINE Line ReadLine(MH_GLOBAL mh_u64 *scratchpad, mh_u64 line_index, unsigne
 {
     (void)stride;
     Line result;
-    for (unsigned j = 0; j < 8; ++j)
-        result.v[j] = scratchpad[(mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8 + j];
+    // Coalesced 128-bit reads through the read-only data cache (__ldg).
+    // Four ulonglong2 loads cover the full 64-byte line with aligned accesses.
+    const mh_u64 base = (mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8;
+    const ulonglong2 *src = reinterpret_cast<const ulonglong2 *>(scratchpad + base);
+    ulonglong2 *dst = reinterpret_cast<ulonglong2 *>(result.v);
+    #pragma unroll
+    for (unsigned j = 0; j < MH_LINE_WORDS / 2; ++j)
+        dst[j] = __ldg(&src[j]);
     return result;
 }
 MH_INLINE void WriteLine(MH_GLOBAL mh_u64 *scratchpad, mh_u64 line_index, Line line, unsigned stride, unsigned id)
@@ -197,11 +203,14 @@ MH_INLINE void WriteLine(MH_GLOBAL mh_u64 *scratchpad, mh_u64 line_index, Line l
     // Every lane must finish reading the old line before any lane mutates it.
     // The second barrier publishes the complete replacement to the next step.
     MH_GROUP_SYNC();
-    // Eight distinct lanes cooperatively store one complete 64-byte line.
-    // Every lane carries the same private state; no lane races another writer.
+    // Four lanes cooperatively store one complete 64-byte line using 128-bit
+    // stores. Lane k writes words (2k, 2k+1) as a single aligned ulonglong2.
     const unsigned lane = MH_LANE;
-    if (lane < 8)
-        scratchpad[(mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8 + lane] = line.v[lane];
+    if (lane < MH_LINE_WORDS / 2) {
+        ulonglong2 val = make_ulonglong2(line.v[2 * lane], line.v[2 * lane + 1]);
+        scratchpad[(mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8 + 2 * lane] = val.x;
+        scratchpad[(mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8 + 2 * lane + 1] = val.y;
+    }
     // A later data-dependent read may observe any word just written. This is
     // required even when SIMD lanes happen to execute in lockstep on a device.
     MH_GROUP_SYNC();

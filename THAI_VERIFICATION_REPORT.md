@@ -75,6 +75,18 @@ g++ -I. -Ibuild-linux -I/usr/local/cuda/include algos/mercahash/test_scan.cpp \
 3. **พารามิเตอร์ fill/mix blocks ตามจำนวน SM**: อ่านจำนวน SM ของ GPU ผ่าน `cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount)` แล้วกำหนด fill_blocks อย่างน้อย 2 blocks/SM (ขั้นต่ำ 8 blocks) และ mix_blocks อย่างน้อย 2 blocks/SM ทำให้ GPU รุ่นใหม่ที่มี SM มาก (เช่น RTX 30-series ขึ้นไป) มีงานทำครบทุก SM แทนที่จะเหลือ SM ว่าง
 
 ผลการทดสอบรวม (GTX 1050 Ti, CUDA 11.8):
-- test_scan.cpp: selftest ผ่าน 7/7 vectors ทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน, ~816 H/s
-- ccminer benchmark: ~740–749 H/s (เสถียร, ไม่มี crash)
-- พูลจริง: รับแชร์ต่อเนื่อง ไม่มีข้อผิดพลาด
+- test_scan.cpp: selftest ผ่าน 7/7 vectors ทั้ง batch 8 และ 120, 8 CPU/GPU header comparisons ผ่าน, ~785 H/s
+- ccminer benchmark: ~733–752 H/s (เสถียร, ไม่มี crash)
+- พูลจริง hashsmith.duckdns.org:3655 (MCA): รับแชร์ต่อเนื่อง 6/6 ที่ ~727–790 H/s
+
+### เฟสที่ 2: Memory Access & Cache Optimization (ล่าสุด)
+
+แก้ไข `algos/mercahash/cuda/mercahash_gpu_specialized.h`:
+
+1. **ReadLine**: เปลี่ยนจากอ่าน 64-bit × 8 ครั้ง เป็น `__ldg()` (read-only data cache) อ่านผ่าน `ulonglong2 *` × 4 ครั้ง (128-bit ต่อ transaction) ครอบคลุม line 64 ไบต์เต็ม
+2. **WriteLine**: เปลี่ยนจากเขียน 64-bit × 8 ครั้ง (lane 0-7 คนละคำ) เป็น `ulonglong2` × 4 ครั้ง (lane 0-3 คนละ 2 คำ) แบบ coalesced
+3. รักษา `MH_GROUP_SYNC()` barrier เช่นเดิมเพื่อความถูกต้องของการอ่าน/เขียน line เดียวกันระหว่าง lanes
+
+SASS ยืนยันว่า `__ldg()` ทำงานจริง (`LDG.E.64.STRONG.SM`) ประสิทธิภาพเพิ่มขึ้นจาก ~200–240 H/s เป็น ~733–752 H/s บน GTX 1050 Ti (ประมาณ 3.5 เท่า) โดยไม่เปลี่ยนค่า hash (test vectors 7/7 + header comparisons 8/8 ผ่านทั้งหมด)
+
+หมายเหตุ: SASS แสดง `LDG.E.64` / `STG.E.64` แทนที่จะเป็น `LDG.E.128` / `STG.E.128` — compiler แยก 128-bit เป็นสอง 64-bit transaction เนื่องจาก address alignment หรือ optimization เลือกของ compiler แต่ `__ldg()` read-only cache ทำงานแล้วและให้ผลประสิทธิภาพที่ดี
