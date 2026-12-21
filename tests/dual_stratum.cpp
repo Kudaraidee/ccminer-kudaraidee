@@ -212,4 +212,15 @@ int main() {
     fused_count(8000000);
     dual_primary_batch(0, 200000, true, 1.0);
     assert(fused_effective_ratio() == 39);   // cooldown window holds at 39
+    // Thermally limited batches are skipped by the single-GPU tuner so SHA3t
+    // is not starved during throttling: the ratio stays at 39 while limited,
+    // then decreases to 38 once the limit clears.
+    thermal_limited = true;
+    fused_count(39000000);
+    dual_primary_batch(0, 1000000, true, 5.0);
+    assert(fused_effective_ratio() == 39);   // stays 39 during thermal limit
+    thermal_limited = false;
+    fused_count(39000000);
+    dual_primary_batch(0, 1000000, true, 5.0);
+    assert(fused_effective_ratio() == 38);   // 39 -> 38 after thermal limit clears
 }

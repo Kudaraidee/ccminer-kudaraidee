@@ -448,6 +448,17 @@ spent cooling, and the real-time API displays zero while paused. Multi-GPU
 retains the original wall-window tuner. `--benchmark` and API control are
 unsupported in fused mode.
 
+On Linux with `--max-temp`, NVML thermal adaptive auto-tune reduces the
+per-GPU nonce cap from 32768 to 16384/8192/4096/2048 and inserts a
+20/45/90/160 ms delay respectively as headroom falls to 8/5/3/1 C below
+the limit. Recovery steps one band at a time with 2 C hysteresis. The
+original `--max-temp`/`--resume-temp` pause remains; fan control is
+untouched, and the wall rate includes the delays.
+
+While thermally limited (nonzero delay), the single-GPU fused ratio tuner
+skips that batch so SHA3t is not starved during throttling: the effective
+ratio holds until the next non-limited window.
+
 RainbowMiner integration: the `Ccminer` class must expose the second (dual
 SHA3t) fields and be configured with both algorithms, Verthash as primary and
 SHA3t as secondary. The miner does not set up pools or wallets automatically;

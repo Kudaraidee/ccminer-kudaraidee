@@ -795,6 +795,9 @@ void dual_log_priority(bool secondary, int priority, int greatest, int least)
 static bool dual_requested;
 #include "core/dual_fused.hpp"
 #include "core/dual_sha3t.hpp"
+#include "core/dual_thermal.hpp"
+
+static dualtune::Thermal thermal_policy[MAX_GPUS];
 
 // Snapshot of dual mining state for the status/API thread. Linux only.
 bool ccminer_dual_summary(double *primary_hs, double *secondary_hs, uint32_t *accepted2, uint32_t *rejected2, unsigned *ratio, bool *automatic, bool *cooling)
@@ -2730,6 +2733,16 @@ static bool wanna_mine(int thr_id)
 #ifdef USE_WRAPNVML
 		struct cgpu_info * cgpu = &thr_info[thr_id].gpu;
 		float temp = gpu_temp(cgpu);
+#ifdef __linux__
+		if (dual_stream_mode && dual_ratio && dual::automatic) {
+			const unsigned old_cap = thermal_policy[thr_id].cap;
+			thermal_policy[thr_id].update(temp, opt_max_temp);
+			dual::thermal_limited = thermal_policy[thr_id].delay_ms != 0;
+			if (old_cap != thermal_policy[thr_id].cap && !opt_quiet)
+				gpulog(LOG_INFO, thr_id, "[dual] thermal %.0fC cap %u delay %u ms",
+					temp, thermal_policy[thr_id].cap, thermal_policy[thr_id].delay_ms);
+		}
+#endif
 		if (temp > opt_max_temp) {
 			if (!conditional_state[thr_id] && !opt_quiet)
 				gpulog(LOG_INFO, thr_id, "temperature too high (%.0f°c), waiting...", temp);
@@ -3230,8 +3243,11 @@ static void *miner_thread(void *userdata)
 		} else {
 #ifdef __linux__
 			// normal mining resumes: let the fused secondary thread mine again
-			if (dual_stream_mode && dual_ratio)
+			if (dual_stream_mode && dual_ratio) {
+				if (dual::automatic && opt_max_temp > 0 && thermal_policy[thr_id].delay_ms)
+					usleep(thermal_policy[thr_id].delay_ms * 1000u);
 				dual::set_paused(thr_id, false);
+			}
 #endif
 			// reapply mem offset if needed
 #if defined(WIN32) && defined(USE_WRAPNVML)
@@ -3448,9 +3464,10 @@ static void *miner_thread(void *userdata)
 		}
 
 #ifdef __linux__
-		// Check the thermal limit every 32768 nonces (one batch at -i 15).
+		// Check the thermal limit every N nonces: the thermal cap (32768 unless
+		// automatic dual tuning lowers it), one batch at -i 15.
 		if (dual_stream_mode && dual_ratio && opt_max_temp > 0)
-		    max64 = min(max64, (uint64_t)32768);
+		    max64 = min(max64, (uint64_t)(dual::automatic ? thermal_policy[thr_id].cap : 32768u));
 #endif
 		// we can't scan more than uint32 capacity
 		max64 = min(UINT32_MAX, max64);

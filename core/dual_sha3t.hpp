@@ -53,6 +53,10 @@ static std::atomic<uint64_t> vh_count(0), sha_count(0);
 // batch: fused_count() accumulates them here and dual_primary_batch()
 // consumes and clears the total on every call.
 thread_local unsigned fused_tls_sha = 0;
+// Set by ccminer.cpp while the primary is NVML-thermally throttled
+// (delay_ms != 0): the single-GPU fused ratio tuner skips these batches so
+// SHA3t is not starved during throttling.
+static thread_local bool thermal_limited = false;
 extern "C" void fused_count(unsigned n) { sha_count += n; fused_tls_sha += n; }
 static std::atomic<unsigned> va(0), vt(0), sa(0), st(0), launch(0);
 // Serialize pool replies so every GPU prints the session counters in order.
@@ -168,7 +172,7 @@ extern "C" void dual_primary_batch(int gpu, uint32_t hashes, bool tuned, double 
     if (active_tuner) {
         static dualtune::ActiveWindow window;
         double primary_khs = 0.0, secondary_mhs = 0.0;
-        if (window.add(hashes, tls_sha, elapsed, 1u, primary_khs, secondary_mhs)) {
+        if (!thermal_limited && window.add(hashes, tls_sha, elapsed, 1u, primary_khs, secondary_mhs)) {
             unsigned before = fused_effective_ratio();
             if (!before) {
                 // configure() seeds this; guard the window if it was bypassed.
