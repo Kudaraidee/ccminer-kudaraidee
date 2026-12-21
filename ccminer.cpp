@@ -9,6 +9,19 @@
  * any later version.  See COPYING for more details.
  */
 
+#ifdef __linux__
+#include <atomic>
+#include <semaphore.h>
+#include <mutex>
+#include <map>
+#include <condition_variable>
+#include <chrono>
+#include <vector>
+#include <string>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 #include <ccminer-config.h>
 #include "algos/emberpow/emberpow_thermal.h"
 #include "algos/emberpow/emberpow_core.h"
@@ -437,6 +450,16 @@ Options:\n\
   -p, --pass=PASSWORD   password for mining server\n\
       --no-strict-ssl   skip TLS certificate and hostname verification\n\
       --cert=FILE       certificate for mining server using SSL\n\
+      --dual-check      Check dual CUDA modules on GPU 0 without a pool\n\
+      --dual-algo=sha3t Linux Verthash + SHA3t in independent CUDA streams\n\
+      --dual-url=URL    SHA3t stratum+tcp://host:port\n\
+      --dual-user=USER  SHA3t worker (--dual-pass defaults to x)\n\
+      --dual-intensity=N  SHA3t intensity 8-25 (default 20)\n\
+      --dual-reserve=N  Optional shared bytes per Verthash block (0-8192)\n\
+      --dual-fused=N    SHA3t nonces per Verthash nonce (1-64)\n\
+      --dual-blocks=N   SHA3t blocks per SM (0 full grid, 1-8 limited)\n\
+      --dual-duty=N     Fixed SHA3t duty 5-100 instead of auto tuning\n\
+      --auto-tune       Tune SHA3t duty or fused ratio up to --dual-fused N\n\
       --verthash-data=FILE  path to verthash.dat (verthash; default ./verthash.dat)\n\
       --generate-verthash-dat  (re)create the verthash.dat at --verthash-data, then exit\n\
   -x, --proxy=[PROTOCOL://]HOST[:PORT]  connect through a proxy\n\
@@ -609,6 +632,18 @@ struct option options[] = {
 	{ "shares-limit", 1, NULL, 1009 },
 	{ "time-limit", 1, NULL, 1008 },
 	{ "threads", 1, NULL, 't' },
+#ifdef __linux__
+	{ "dual-algo", 1, NULL, 1400 },
+	{ "dual-url", 1, NULL, 1401 },
+	{ "dual-user", 1, NULL, 1402 },
+	{ "dual-pass", 1, NULL, 1403 },
+	{ "dual-intensity", 1, NULL, 1404 },
+	{ "auto-tune", 0, NULL, 1405 },
+	{ "dual-duty", 1, NULL, 1406 },
+	{ "dual-blocks", 1, NULL, 1407 },
+	{ "dual-reserve", 1, NULL, 1408 },
+	{ "dual-fused", 1, NULL, 1409 },
+#endif
 	{ "verthash-data", 1, NULL, 1099 },
 	{ "generate-verthash-dat", 0, NULL, 1210 },
 	{ "vote", 1, NULL, 1022 },
@@ -747,6 +782,40 @@ void format_hashrate(double hashrate, char *output)
 		format_hashrate_unit(hashrate, output, "H/s");
 }
 
+bool dual_stream_mode = false;
+unsigned dual_blocks_per_sm = 0;
+extern "C" { unsigned dual_reserve = 0; }
+#ifdef __linux__
+void dual_log_priority(bool secondary, int priority, int greatest, int least)
+{
+	applog(LOG_NOTICE, "[dual] %s CUDA stream priority %d (range %d..%d)",
+		secondary ? "SHA3t" : "Verthash", priority, greatest, least);
+}
+
+static bool dual_requested;
+#include "core/dual_fused.hpp"
+#include "core/dual_sha3t.hpp"
+
+// Snapshot of dual mining state for the status/API thread. Linux only.
+bool ccminer_dual_summary(double *primary_hs, double *secondary_hs, uint32_t *accepted2, uint32_t *rejected2, unsigned *ratio, bool *automatic, bool *cooling)
+{
+	if (!dual_stream_mode) return false;
+	std::lock_guard<std::mutex> lock(dual::share_lock);
+	*cooling = true;
+	for (unsigned i = 0; i < opt_n_threads; ++i)
+		if (!dual::paused[i].load()) { *cooling = false; break; }
+	*primary_hs = dual::published_vh_hs;
+	*secondary_hs = dual::published_sha_hs;
+	if (*cooling) { *primary_hs = 0.0; *secondary_hs = 0.0; }
+	*accepted2 = dual::sa.load();
+	*rejected2 = dual::st.load() - dual::sa.load();
+	*ratio = dual_ratio ? dual::fused_effective_ratio() : 0;
+	*automatic = dual_ratio && dual::automatic;
+	return true;
+}
+
+#endif
+
 /**
  * Exit app
  */
@@ -760,6 +829,14 @@ void proper_exit(int reason)
 	/* Release parked threads before CUDA teardown and join the control
 	 * worker while its wait can still see abort_flag. */
 	api_ctl_shutdown();
+#ifdef __linux__
+	dual::stopping = true;
+	const auto dual_end = dual::snapshot();
+	for (int n = 0; n < dual::started; ++n)
+		if (!pthread_equal(pthread_self(), dual::threads[n])) pthread_join(dual::threads[n], NULL);
+	if (dual_stream_mode && dual::started)
+		dual::report_summary(dual_end);
+#endif
 	usleep(200 * 1000);
 	cuda_shutdown();
 
@@ -1054,12 +1131,17 @@ int share_result(int result, int pooln, double sharediff, const char *reason)
 		sprintf(solved, " solved: %u", p->solved_count);
 	}
 
-	applog(LOG_NOTICE, "accepted: %lu/%lu (%s), %s %s%s",
+#ifdef __linux__
+	if (dual_stream_mode)
+		dual::report_share(false, result, sharediff, reason, solved);
+	else
+#endif
+		applog(LOG_NOTICE, "accepted: %lu/%lu (%s), %s %s%s",
 			p->accepted_count,
 			p->accepted_count + p->rejected_count,
 			suppl, s, flag, solved);
 	if (reason) {
-		applog(LOG_WARNING, "reject reason: %s", reason);
+		if (!dual_stream_mode) applog(LOG_WARNING, "reject reason: %s", reason);
 		if (!check_dups && strncasecmp(reason, "duplicate", 9) == 0) {
 			applog(LOG_WARNING, "enabling duplicates check feature");
 			check_dups = true;
@@ -2581,7 +2663,8 @@ header_done:
 		stratum_diff = sctx->job.diff;
 		if (opt_showdiff && work->targetdiff != stratum_diff)
 			snprintf(sdiff, sizeof(sdiff), " (%s)", format_diff(work->targetdiff, td, sizeof(td)));
-		applog(LOG_WARNING, "Stratum difficulty set to %s%s",
+		applog(LOG_WARNING,
+			"%sStratum difficulty set to %s%s", dual_stream_mode ? "[verthash] " : "",
 			format_diff(stratum_diff, sd, sizeof(sd)), sdiff);
 	}
 
@@ -3089,6 +3172,21 @@ static void *miner_thread(void *userdata)
 		/* conditional mining */
 		if (!wanna_mine(thr_id))
 		{
+#ifdef __linux__
+			// A fused SHA3t request may still reference the device buffers.
+			// Pausing the primary stops both kernels without freeing live memory.
+			if (dual_stream_mode && dual_ratio) {
+				pthread_mutex_lock(&stats_lock);
+				thr_hashrates[thr_id] = 0;
+				pthread_mutex_unlock(&stats_lock);
+				// Keep the fused secondary Session::run from issuing CUDA work
+				// while we wait for the pause to lift.
+				dual::mark_cooling();
+				dual::set_paused(thr_id, true);
+				sleep(1);
+				continue;
+			}
+#endif
 			// reset default mem offset before idle..
 #if defined(WIN32) && defined(USE_WRAPNVML)
 			if (need_memclockrst) nvapi_toggle_clocks(thr_id, false);
@@ -3130,6 +3228,11 @@ static void *miner_thread(void *userdata)
 			if (!thr_id) pools[cur_pooln].wait_time += 5;
 			continue;
 		} else {
+#ifdef __linux__
+			// normal mining resumes: let the fused secondary thread mine again
+			if (dual_stream_mode && dual_ratio)
+				dual::set_paused(thr_id, false);
+#endif
 			// reapply mem offset if needed
 #if defined(WIN32) && defined(USE_WRAPNVML)
 			if (need_memclockrst) nvapi_toggle_clocks(thr_id, true);
@@ -3344,6 +3447,11 @@ static void *miner_thread(void *userdata)
 			max64 = max(minmax-1, max64);
 		}
 
+#ifdef __linux__
+		// Check the thermal limit every 32768 nonces (one batch at -i 15).
+		if (dual_stream_mode && dual_ratio && opt_max_temp > 0)
+		    max64 = min(max64, (uint64_t)32768);
+#endif
 		// we can't scan more than uint32 capacity
 		max64 = min(UINT32_MAX, max64);
 
@@ -3742,7 +3850,7 @@ static void *miner_thread(void *userdata)
 			rc = nebhash_scanhash(thr_id, &work, max_nonce, &hashes_done);
 			break;
 		case ALGO_VERTHASH:
-			rc = scanhash_verthash(thr_id, &work, max_nonce, &hashes_done);
+			rc = scanhash_verthash(thr_id, &work, max_nonce, &hashes_done, &tv_start);
 			break;
 		case ALGO_EQUIHASH:
 			rc = scanhash_equihash(thr_id, &work, max_nonce, &hashes_done);
@@ -3896,7 +4004,7 @@ static void *miner_thread(void *userdata)
 			hashlog_remember_scan_range(&work);
 
 		/* output */
-		if (!opt_quiet && loopcnt > 1 && (opt_algo != ALGO_NEBHASH || thr_hashrates[thr_id] > 0) &&
+		if (!dual_stream_mode && !opt_quiet && loopcnt > 1 && (opt_algo != ALGO_NEBHASH || thr_hashrates[thr_id] > 0) &&
 		    (time(NULL) - tm_rate_log) > opt_maxlograte) {
 			format_hashrate(thr_hashrates[thr_id], s);
 			gpulog(LOG_INFO, thr_id, "%s, %s", device_name[dev_id], s);
@@ -3924,6 +4032,14 @@ static void *miner_thread(void *userdata)
 
 			// X-Mining-Hashrate
 			global_hashrate = llround(hashrate);
+#ifdef __linux__
+			static time_t dual_report = 0;
+			if (opt_algo == ALGO_VERTHASH && getenv("CCMINER_VH_REPORT") &&
+			    time(NULL) - dual_report >= 10 && global_hashrate) {
+				fprintf(stderr, "CCMINER_VH_RATE %llu\n", (unsigned long long)global_hashrate);
+				dual_report = time(NULL);
+			}
+#endif
 		}
 
 		if (firstwork_time == 0)
@@ -4179,7 +4295,7 @@ static bool stratum_handle_response(char *buf)
 	// The work is gone by now, so look the submit id up for this share's own
 	// difficulty. Must not be keyed on the job that is live now: a response can
 	// arrive after a job change.
-	submit_id_lookup((uint32_t)num, &sharediff);
+	if (!submit_id_lookup((uint32_t)num, &sharediff) && dual_stream_mode) sharediff = 0.;
 
 	gettimeofday(&tv_answer, NULL);
 	timeval_subtract(&diff, &tv_answer, &stratum.tv_submit);
@@ -4238,7 +4354,7 @@ wait_stratum_url:
 	if (!stratum.url)
 		goto out;
 
-	if (!pool_is_switching)
+	if (!pool_is_switching && !dual_stream_mode)
 		applog(LOG_BLUE, "Starting on %s", stratum.url);
 
 	ctx->pooln = pooln = cur_pooln;
@@ -4842,6 +4958,53 @@ void parse_arg(int key, char *arg)
 		free(opt_cert);
 		opt_cert = strdup(arg);
 		break;
+#ifdef __linux__
+	case 1400: dual_requested = true; dual::algo = arg; break;
+	case 1401: dual_requested = true; dual::url = arg; break;
+	case 1402: dual_requested = true; dual::user = arg; break;
+	case 1403: dual_requested = true; dual::password = arg; break;
+	case 1404: {
+		dual_requested = true;
+		char *end;
+		double intensity = strtod(arg, &end);
+		if (*end || !(intensity >= 8 && intensity <= 25)) show_usage_and_exit(1);
+		dual::batch = ((unsigned)exp2(intensity)) & ~255u;
+		break;
+	}
+	case 1409: {
+		char *end;
+		long ratio = strtol(arg, &end, 10);
+		if (end == arg || *end || ratio < 1 || ratio > 64) show_usage_and_exit(1);
+		dual_requested = true;
+		dual_ratio = ratio;
+		break;
+	}
+	case 1408: {
+		char *end;
+		long bytes = strtol(arg, &end, 10);
+		if (end == arg || *end || bytes < 0 || bytes > 8192) show_usage_and_exit(1);
+		dual_requested = true;
+		dual_reserve = bytes;
+		break;
+	}
+	case 1407: {
+		char *end;
+		long blocks = strtol(arg, &end, 10);
+		if (end == arg || *end || blocks < 0 || blocks > 8) show_usage_and_exit(1);
+		dual_requested = true;
+		dual_blocks_per_sm = blocks;
+		break;
+	}
+	case 1406: {
+		char *end;
+		long d = strtol(arg, &end, 10);
+		if (*end || d < 5 || d > 100) show_usage_and_exit(1);
+		dual_requested = dual::fixed_duty = true;
+		dual::duty = (int)d;
+		break;
+	}
+	case 1405: dual_requested = dual::automatic = true; break;
+#endif
 	case 1099: /* --verthash-data */
 		free(opt_verthash_data);
 		opt_verthash_data = strdup(arg);
@@ -5330,6 +5493,27 @@ static void parse_single_opt(int opt, int argc, char *argv[])
 	optind = prev; // reset argv index
 }
 
+#ifdef __linux__
+// A signal can interrupt the thread holding the logging or share mutex.
+// Wake a normal thread to join workers and print the final report.
+static sem_t dual_interrupt;
+static void dual_sigint(int)
+{
+	const int saved = errno;
+	sem_post(&dual_interrupt);
+	errno = saved;
+}
+
+static void *dual_shutdown_thread(void *)
+{
+	while (sem_wait(&dual_interrupt) != 0)
+		if (errno != EINTR) return NULL;
+	applog(LOG_INFO, "SIGINT received, exiting");
+	proper_exit(EXIT_CODE_KILLED);
+	return NULL;
+}
+#endif
+
 #ifndef WIN32
 static void signal_handler(int sig)
 {
@@ -5375,13 +5559,57 @@ BOOL WINAPI ConsoleHandler(DWORD dwType)
 }
 #endif
 
+#ifdef __linux__
+extern "C" cudaError_t dual_probe_verthash(const char **stage, int *arch);
+extern "C" cudaError_t dual_probe_sha3t(const char **stage, int *arch);
+
+// Both workers share the primary context. Reset only before either worker
+// can allocate a stream, copy constants or upload the Verthash dataset.
+static bool prepare_dual_gpu(int device)
+{
+	const char *stage = "cudaSetDevice";
+	int vh = 0, sha = 0;
+	cudaError_t err = cudaSetDevice(device);
+	if (err == cudaSuccess) {
+		stage = "cudaDeviceReset";
+		err = cudaDeviceReset();
+	}
+	if (err == cudaSuccess) {
+		stage = "cudaSetDeviceFlags";
+		err = cudaSetDeviceFlags(opt_cudaschedule < 0 ? cudaDeviceScheduleBlockingSync :
+			(unsigned)opt_cudaschedule & cudaDeviceScheduleMask);
+	}
+	if (err == cudaSuccess) {
+		stage = "CUDA context initialization";
+		err = cudaFree(nullptr);
+	}
+	if (err == cudaSuccess) err = dual_probe_verthash(&stage, &vh);
+	if (err == cudaSuccess) err = dual_probe_sha3t(&stage, &sha);
+	if (err != cudaSuccess) {
+		applog(LOG_ERR, "[dual] GPU #%d: %s failed: %s (%d)",
+			device, stage, cudaGetErrorString(err), (int)err);
+		return false;
+	}
+	applog(LOG_NOTICE, "[dual] GPU #%d: CUDA modules ready, Verthash sm_%d, SHA3t sm_%d",
+		device, vh, sha);
+	return true;
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	struct thr_info *thr;
 	int i;
 
+#ifdef __linux__
+	if (argc == 2 && !strcmp(argv[1], "--dual-check"))
+		return prepare_dual_gpu(0) ? 0 : 1;
+#endif
 	// get opt_quiet early
 	parse_single_opt('q', argc, argv);
+#ifdef __linux__
+	parse_single_opt('h', argc, argv);
+#endif
 
 	printf("*** ccminer-kudaraidee " PACKAGE_VERSION " for nVidia GPUs by Kudaraidee ***\n");
 	printf("    based on tpfuemp/ccminer-tpfuemp 2026.11.1 (tpruvot 2.3.1 base)\n");
@@ -5461,6 +5689,13 @@ int main(int argc, char *argv[])
 			parse_cmdline(argc, argv);
 		}
 	}
+
+#ifdef __linux__
+	if (!dual::configure() || (dual_stream_mode && !strlen(rpc_url))) {
+		applog(LOG_ERR, "Dual mode requires one Verthash pool, --dual-algo sha3t --dual-url stratum+tcp://host:port --dual-user USER, no benchmark or API control");
+		return 1;
+	}
+#endif
 
 	// One-shot utility: (re)create the Verthash data file, verify it, then exit.
 	// Needs no pool/URL. Takes several minutes and writes ~1.19 GiB to disk.
@@ -5575,7 +5810,19 @@ int main(int argc, char *argv[])
 
 #ifndef WIN32
 	/* Always catch Ctrl+C */
-	signal(SIGINT, signal_handler);
+#ifdef __linux__
+	if (dual_stream_mode) {
+		pthread_t shutdown_thread;
+		if (sem_init(&dual_interrupt, 0, 0) ||
+		    pthread_create(&shutdown_thread, NULL, dual_shutdown_thread, NULL)) {
+			applog(LOG_ERR, "Failed to initialize dual shutdown handler");
+			return EXIT_CODE_SW_INIT_ERROR;
+		}
+		pthread_detach(shutdown_thread);
+		signal(SIGINT, dual_sigint);
+	} else
+#endif
+		signal(SIGINT, signal_handler);
 #else
 	SetConsoleCtrlHandler((PHANDLER_ROUTINE)ConsoleHandler, TRUE);
 	if (opt_priority > 0) {
@@ -5684,6 +5931,9 @@ int main(int argc, char *argv[])
 
 	/* real start of the stratum work */
 	if (want_stratum && have_stratum) {
+#ifdef __linux__
+		if (dual_stream_mode) dual::report_pools(rpc_url);
+#endif
 		tq_push(thr_info[stratum_thr_id].q, strdup(rpc_url));
 	}
 
@@ -5710,7 +5960,7 @@ int main(int argc, char *argv[])
 				gpu_reinit = true;
 			if (!is_windows() && nvml_set_clocks(hnvml, device_map[n]) == 1)
 				gpu_reinit = true;
-			if (gpu_reinit) {
+			if (gpu_reinit && !dual_stream_mode) {
 				cuda_reset_device(n, NULL);
 			}
 		}
@@ -5730,10 +5980,25 @@ int main(int argc, char *argv[])
 		applog(LOG_INFO, "GPU monitoring is not available.");
 
 	// force reinit to set default device flags
-	if (opt_cudaschedule >= 0 && !hnvml) {
+	if (!dual_stream_mode && opt_cudaschedule >= 0 && !hnvml) {
 		for (int n=0; n < active_gpus; n++) {
 			cuda_reset_device(n, NULL);
 		}
+	}
+#endif
+
+#ifdef __linux__
+	if (dual_stream_mode) {
+		bool repeated_device = false;
+		for (int a = 0; a < opt_n_threads && a < MAX_GPUS; ++a)
+			for (int b = 0; b < a; ++b)
+				if (device_map[a] == device_map[b]) repeated_device = true;
+		if (gpu_threads != 1 || opt_n_threads > MAX_GPUS || repeated_device) {
+			applog(LOG_ERR, "Dual mode requires one primary worker per device");
+			return 1;
+		}
+		for (int n = 0; n < opt_n_threads; ++n)
+			if (!prepare_dual_gpu(device_map[n])) return EXIT_CODE_SW_INIT_ERROR;
 	}
 #endif
 
@@ -5773,6 +6038,16 @@ int main(int argc, char *argv[])
 	}
 #endif
 
+#ifdef __linux__
+	if (dual_stream_mode) {
+		applog(LOG_NOTICE, "[dual] Verthash + SHA3t, PID %d, independent CUDA streams", (int)getpid());
+		for (int n = 0; n < opt_n_threads; ++n) {
+			if (pthread_create(&dual::threads[n], NULL, dual::worker, (void*)(intptr_t)n))
+				proper_exit(EXIT_CODE_SW_INIT_ERROR);
+			++dual::started;
+		}
+	}
+#endif
 	/* start mining threads */
 	for (i = 0; i < opt_n_threads; i++) {
 		thr = &thr_info[i];

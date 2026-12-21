@@ -18,6 +18,9 @@
 // with the CPU oracle + fulltest before submit.
 
 #include <cuda_runtime.h>
+#include "cuda/dual_stream.cuh"
+#include "cuda/dual_fused.h"
+#include "cuda/fused_index.hpp"
 #include <stdint.h>
 #include "cuda/sha3_device.cuh"
 
@@ -121,7 +124,7 @@ __global__ void verthash_gpu_sha3_256(uint2 *iohashes, const uint in18, const ui
 
 // ---------------------------------------------------------------------------
 // 3) IO/mix. 4 lanes cooperate per nonce. WORK_SIZE threads/block.
-#define VH_WORK_SIZE 64
+#define VH_WORK_SIZE 128
 #define VH_GROUPS    (VH_WORK_SIZE / 4)   // 4-lane groups per block
 
 // Subset held TRANSPOSED: word w of group g at [w * VH_GROUPS + g]. The word
@@ -134,14 +137,53 @@ __global__ void verthash_gpu_sha3_256(uint2 *iohashes, const uint in18, const ui
 // datafile shifted left by 16 B lets an odd index read the same logical bytes
 // from an aligned address:  even -> A[2*idx],  odd -> B[2*(idx-1)].
 // Hash unchanged. Costs ~1.19 GiB; the host passes NULL when VRAM is short.
+// The final warp hashes a separate Stratum job while the other four
+// issue dependent Verthash loads. All synchronization below is warp-local.
+static __device__ __forceinline__ void fused_sha3t(const FusedJob &job)
+{
+    for (unsigned offset = fused::first(blockIdx.x, threadIdx.x); offset < job.count;
+         offset += fused::stride(gridDim.x)) {
+        const unsigned nonce = job.first + offset;
+        uint2 st[25];
+        #pragma unroll
+        for (int i = 0; i < 9; ++i)
+            st[i] = make_uint2(job.header[2*i], job.header[2*i+1]);
+        st[9] = make_uint2(job.header[18], __byte_perm(nonce, 0, 0x0123));
+        #pragma unroll 1
+        for (int pass = 0; pass < 3; ++pass) {
+            #pragma unroll
+            for (int i = 10; i < 25; ++i) st[i] = make_uint2(0, 0);
+            if (pass) {
+                #pragma unroll
+                for (int i = 4; i < 10; ++i) st[i] = make_uint2(0, 0);
+                st[4].x = 6;
+            } else st[10].x = 6;
+            st[16].y = 0x80000000U;
+            sha3_keccakf_1600(st);
+        }
+        if (st[3].y < job.hi || (st[3].y == job.hi && st[3].x <= job.lo)) {
+            unsigned old = atomicMin(job.result, nonce);
+            if (old != UINT32_MAX) atomicMin(job.result + 1, old > nonce ? old : nonce);
+        }
+    }
+}
+
 template <bool MAGIC_ADD, bool DUAL>
 __global__ void
-__launch_bounds__(VH_WORK_SIZE)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+__launch_bounds__(VH_WORK_SIZE + 32, 5)
+#else
+__launch_bounds__(VH_WORK_SIZE + 32)
+#endif
 verthash_gpu_io(uint2 *iohashes, const uint2 *__restrict__ kstates,
                 const uint2 *__restrict__ memory, const uint2 *__restrict__ memory_odd,
-                const uint firstNonce, uint *results, const uint target)
+                const uint firstNonce, uint *results, const uint target, FusedJob job)
 {
-	const uint globalThId = blockDim.x * blockIdx.x + threadIdx.x;
+	if (threadIdx.x >= VH_WORK_SIZE) {
+		fused_sha3t(job);
+		return;
+	}
+	const uint globalThId = VH_WORK_SIZE * blockIdx.x + threadIdx.x;
 	const uint lgr4id = (globalThId & (VH_WORK_SIZE - 1)) >> 2;  // local 4-lane group
 	const uint gr4id  = globalThId >> 2;                          // nonce index
 	const uint gr4e   = globalThId & 3;                           // lane 0..3
@@ -264,7 +306,7 @@ extern "C" {
 
 void verthash_cuda_set_header(const uint32_t header19[19])
 {
-	cudaMemcpyToSymbol(c_vh_header, header19, sizeof(uint32_t) * 19);
+	dual_check(cudaMemcpyToSymbolAsync(c_vh_header, header19, sizeof(uint32_t) * 19, 0, cudaMemcpyHostToDevice, dual_stream()));
 }
 
 void verthash_cuda_set_mdiv(uint32_t mdiv)
@@ -275,14 +317,15 @@ void verthash_cuda_set_mdiv(uint32_t mdiv)
 	if (mdiv >= 2) vh_magicu(mdiv, &magic, &shift, &add);
 
 	s_magic_add = add;
-	cudaMemcpyToSymbol(c_vh_mdiv,  &mdiv,  sizeof(uint32_t));
-	cudaMemcpyToSymbol(c_vh_magic, &magic, sizeof(uint32_t));
-	cudaMemcpyToSymbol(c_vh_shift, &shift, sizeof(uint32_t));
+	dual_check(cudaMemcpyToSymbolAsync(c_vh_mdiv,  &mdiv,  sizeof(uint32_t), 0, cudaMemcpyHostToDevice, dual_stream()));
+	dual_check(cudaMemcpyToSymbolAsync(c_vh_magic, &magic, sizeof(uint32_t), 0, cudaMemcpyHostToDevice, dual_stream()));
+	dual_check(cudaMemcpyToSymbolAsync(c_vh_shift, &shift, sizeof(uint32_t), 0, cudaMemcpyHostToDevice, dual_stream()));
+	dual_check(cudaStreamSynchronize(dual_stream()));
 }
 
 void verthash_cuda_precompute(uint2 *d_kstates)
 {
-	verthash_gpu_precompute<<<1, 8>>>(d_kstates);
+	verthash_gpu_precompute<<<1, 8, 0, dual_stream()>>>(d_kstates);
 }
 
 // nonces MUST be a multiple of 256 (exact grids; the 4-lane IO kernel launches
@@ -293,24 +336,63 @@ void verthash_cuda_hash(uint2 *d_iohashes, const uint2 *d_kstates, const uint2 *
                         uint32_t *d_results, uint32_t target)
 {
 	const uint32_t blocks = (nonces * 4) / VH_WORK_SIZE;
+	// On GP107, twelve 64-thread IO blocks can leave too few registers
+	// for a SHA3t block. Reserve a small amount of shared memory per CTA.
+	unsigned reserve = 0;
+#ifdef __linux__
+	extern unsigned dual_reserve;
+	if (dual_stream_mode) reserve = dual_reserve;
+#endif
 
-	verthash_gpu_sha3_256<<<nonces / 256, 256>>>(d_iohashes, in18, firstNonce);
+	verthash_gpu_sha3_256<<<nonces / 256, 256, 0, dual_stream()>>>(d_iohashes, in18, firstNonce);
 
+	FusedJob job = {};
+#ifdef __linux__
+	int device = 0;
+	if (dual_stream_mode && dual_ratio && nonces > 256) {
+		dual_check(cudaGetDevice(&device));
+		job = fused_take(device, nonces);
+	}
+#endif
+	const unsigned width = VH_WORK_SIZE + (job.count ? 32 : 0);
 	if (d_memory_odd) {
 		if (s_magic_add)
-			verthash_gpu_io<true, true><<<blocks, VH_WORK_SIZE>>>(
-				d_iohashes, d_kstates, d_memory, d_memory_odd, firstNonce, d_results, target);
+			verthash_gpu_io<true, true><<<blocks, width, reserve, dual_stream()>>>(
+				d_iohashes, d_kstates, d_memory, d_memory_odd, firstNonce, d_results, target, job);
 		else
-			verthash_gpu_io<false, true><<<blocks, VH_WORK_SIZE>>>(
-				d_iohashes, d_kstates, d_memory, d_memory_odd, firstNonce, d_results, target);
+			verthash_gpu_io<false, true><<<blocks, width, reserve, dual_stream()>>>(
+				d_iohashes, d_kstates, d_memory, d_memory_odd, firstNonce, d_results, target, job);
 	} else {
 		if (s_magic_add)
-			verthash_gpu_io<true, false><<<blocks, VH_WORK_SIZE>>>(
-				d_iohashes, d_kstates, d_memory, NULL, firstNonce, d_results, target);
+			verthash_gpu_io<true, false><<<blocks, width, reserve, dual_stream()>>>(
+				d_iohashes, d_kstates, d_memory, NULL, firstNonce, d_results, target, job);
 		else
-			verthash_gpu_io<false, false><<<blocks, VH_WORK_SIZE>>>(
-				d_iohashes, d_kstates, d_memory, NULL, firstNonce, d_results, target);
+			verthash_gpu_io<false, false><<<blocks, width, reserve, dual_stream()>>>(
+				d_iohashes, d_kstates, d_memory, NULL, firstNonce, d_results, target, job);
 	}
+#ifdef __linux__
+	if (job.count) {
+		dual_check(cudaStreamSynchronize(dual_stream()));
+		fused_done(device);
+	}
+#endif
 }
 
 } // extern "C"
+
+#ifdef __linux__
+extern "C" cudaError_t dual_probe_verthash(const char **stage, int *arch)
+{
+	cudaFuncAttributes attr = {};
+	void *ptr = nullptr;
+	*stage = "verthash_gpu_precompute";
+	cudaError_t err = cudaFuncGetAttributes(&attr, verthash_gpu_precompute);
+	if (err != cudaSuccess) return err;
+	*arch = attr.binaryVersion;
+	*stage = "verthash_gpu_sha3_256";
+	err = cudaFuncGetAttributes(&attr, verthash_gpu_sha3_256);
+	if (err != cudaSuccess) return err;
+	*stage = "c_vh_header";
+	return cudaGetSymbolAddress(&ptr, c_vh_header);
+}
+#endif

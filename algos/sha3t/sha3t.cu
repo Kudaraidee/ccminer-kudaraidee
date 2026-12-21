@@ -1,3 +1,6 @@
+#ifdef __linux__
+#include <chrono>
+#endif
 /*
  * SHA3-256t — triple NIST SHA3-256 GPU miner
  *
@@ -12,8 +15,16 @@ extern "C" {
 #include "miner.h"
 }
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #undef ROTL64
 #include "cuda/helper.cuh"
+#include "cuda/dual_stream.cuh"
+#include "cuda/dual_fused.h"
+#ifdef __linux__
+static uint32_t *fused_output[MAX_GPUS];
+#endif
 
 extern void sha3t_cpu_init(int thr_id);
 extern void sha3t_cpu_free(int thr_id);
@@ -42,6 +53,7 @@ extern "C" void sha3t256_hash(void *state, const void *input)
 }
 
 static bool init[MAX_GPUS] = { 0 };
+static uint32_t last_header[MAX_GPUS][19];
 
 extern "C" int scanhash_sha3t(int thr_id, struct work *work,
                                uint32_t max_nonce, unsigned long *hashes_done)
@@ -58,21 +70,25 @@ extern "C" int scanhash_sha3t(int thr_id, struct work *work,
 	if (strstr(device_name[dev_id], "GTX 1080")) intensity = 25;
 	if (strstr(device_name[dev_id], "GTX 1070")) intensity = 24;
 
-	uint32_t throughput = cuda_default_throughput(thr_id, 1U << intensity);
+	uint32_t throughput = dual_stream_mode ? max_nonce - first_nonce : cuda_default_throughput(thr_id, 1U << intensity);
 	if (init[thr_id]) throughput = min(throughput, max_nonce - first_nonce);
 
 	if (opt_benchmark)
 		ptarget[7] = 0x0000ffff;
 
-	if (!init[thr_id]) {
+	bool fresh = !init[thr_id];
+	if (fresh) {
 		cudaSetDevice(dev_id);
-		if (opt_cudaschedule == -1 && gpu_threads == 1) {
+		if (!dual_stream_mode && opt_cudaschedule == -1 && gpu_threads == 1) {
 			cudaDeviceReset();
 			cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
 			CUDA_LOG_ERROR();
 		}
-		cuda_get_arch(thr_id);
+		if (!dual_stream_mode) cuda_get_arch(thr_id);
 		sha3t_cpu_init(thr_id);
+#ifdef __linux__
+		if (dual_ratio) dual_check(cudaMalloc(&fused_output[thr_id], 2 * sizeof(uint32_t)));
+#endif
 		gpulog(LOG_INFO, thr_id, "Intensity set to %g, %u cuda threads",
 		       throughput2intensity(throughput), throughput);
 		init[thr_id] = true;
@@ -82,13 +98,60 @@ extern "C" int scanhash_sha3t(int thr_id, struct work *work,
 		be32enc(&endiandata[k], pdata[k]);
 
 	const uint2 highTarget = make_uint2(ptarget[6], ptarget[7]);
-	sha3t_setBlock_80((uint64_t*) endiandata);
+	// The nonce changes on every batch, the 76-byte header only on a job change.
+	if (!dual_stream_mode || fresh || memcmp(last_header[thr_id], endiandata, 76)) {
+		endiandata[19] = 0;
+		sha3t_setBlock_80((uint64_t*) endiandata);
+		memcpy(last_header[thr_id], endiandata, 76);
+	}
 	sha3t_setOutput(thr_id);
+#ifdef __linux__
+	const char *control = getenv("CCMINER_SHA3T_DUTY_FD");
+	const int fd = control ? atoi(control) : -1;
+	using Clock = std::chrono::steady_clock;
+#endif
 
 	do {
 		*hashes_done = pdata[19] - first_nonce + throughput;
 
-		sha3t_cpu_hash_80(thr_id, throughput, pdata[19], work->nonces, highTarget);
+#ifdef __linux__
+		const auto start = fd >= 0 ? Clock::now() : Clock::time_point();
+#endif
+#ifdef __linux__
+		if (dual_ratio) {
+			FusedJob job = {};
+			memcpy(job.header, endiandata, sizeof(job.header));
+			job.first = pdata[19];
+			job.count = throughput;
+			job.hi = ptarget[7];
+			job.lo = ptarget[6];
+			job.result = fused_output[thr_id];
+			auto stream = dual_stream(true);
+			dual_check(cudaMemsetAsync(job.result, 0xff, 8, stream));
+			dual_check(cudaStreamSynchronize(stream));
+			throughput = fused_submit(dev_id, job);
+			*hashes_done = throughput;
+			if (!throughput) return 0;
+			dual_check(cudaMemcpyAsync(work->nonces, job.result, 8, cudaMemcpyDeviceToHost, stream));
+			dual_check(cudaStreamSynchronize(stream));
+			max_nonce = first_nonce + throughput;
+		} else
+#endif
+			sha3t_cpu_hash_80(thr_id, throughput, pdata[19], work->nonces, highTarget);
+#ifdef __linux__
+		// Pace the GPU thread only. Stratum continues receiving new work.
+		unsigned char duty;
+		if (fd >= 0 && work->nonces[0] == UINT32_MAX &&
+		    pread(fd, &duty, 1, 0) == 1 && duty >= 5 && duty < 100) {
+			auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+			auto delay = elapsed * (100 - duty) / duty;
+			while (delay > 0 && !work_restart[thr_id].restart) {
+				int slice = delay > 10000 ? 10000 : (int)delay;
+				usleep(slice);
+				delay -= slice;
+			}
+		}
+#endif
 
 		if (work->nonces[0] != UINT32_MAX && bench_algo < 0) {
 			const uint32_t Htarg = ptarget[7];
@@ -119,6 +182,7 @@ extern "C" int scanhash_sha3t(int thr_id, struct work *work,
 					gpulog(LOG_WARNING, thr_id,
 					       "result for %08x does not validate on CPU!",
 					       work->nonces[0]);
+				if (dual_stream_mode) return 0;
 				pdata[19] = work->nonces[0] + 1;
 				sha3t_setOutput(thr_id);
 				continue;
@@ -140,8 +204,14 @@ extern "C" int scanhash_sha3t(int thr_id, struct work *work,
 extern "C" void free_sha3t(int thr_id)
 {
 	if (!init[thr_id]) return;
-	cudaDeviceSynchronize();
+	cudaStreamSynchronize(dual_stream(true));
 	sha3t_cpu_free(thr_id);
-	cudaDeviceSynchronize();
+#ifdef __linux__
+	if (fused_output[thr_id]) {
+		cudaFree(fused_output[thr_id]);
+		fused_output[thr_id] = nullptr;
+	}
+#endif
+	cudaStreamSynchronize(dual_stream(true));
 	init[thr_id] = false;
 }

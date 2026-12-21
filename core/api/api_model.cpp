@@ -40,6 +40,14 @@ extern uint32_t device_plimit[MAX_GPUS];
 extern time_t api_startup_time;
 extern time_t api_stats_since;
 
+#ifdef __linux__
+/* Implemented elsewhere (ccminer core). Reports the secondary (dual) algo
+ * hashrate in H/s, plus its accepted/rejected counts and fusion state. */
+extern bool ccminer_dual_summary(double *primary_hs, double *secondary_hs,
+                                 uint32_t *accepted2, uint32_t *rejected2,
+                                 unsigned *ratio, bool *automatic, bool *cooling);
+#endif
+
 static void copy_str(char *dst, size_t dstlen, const char *src)
 {
 	if (!dstlen) return;
@@ -80,7 +88,31 @@ void api_collect_summary(struct api_summary_snapshot *s)
 	s->api_version = APIVERSION;
 	get_currentalgo(s->algo, sizeof(s->algo));
 	s->gpus = active_gpus;
+#ifdef __linux__
+	{
+		double primary_hs = 0., secondary_hs = 0.;
+		uint32_t d_accepted = 0, d_rejected = 0;
+		unsigned d_ratio = 0;
+		bool d_auto = false, d_cooling = false;
+		if (ccminer_dual_summary(&primary_hs, &secondary_hs,
+		                         &d_accepted, &d_rejected,
+		                         &d_ratio, &d_auto, &d_cooling)) {
+			/* Primary hashrate comes from the dual report; primary ACC/REJ
+			 * stay the pool-derived counts below. */
+			s->dual = true;
+			s->khs = primary_hs / 1000.0;
+			s->khs2 = secondary_hs / 1000.0;
+			s->accepted2 = d_accepted;
+			s->rejected2 = d_rejected;
+			s->fused_ratio = d_ratio;
+			s->fused_auto = d_auto;
+			s->cooling = d_cooling;
+		} else
+			s->khs = mining_is_parked() ? 0. : (double) global_hashrate / 1000.;
+	}
+#else
 	s->khs = mining_is_parked() ? 0. : (double) global_hashrate / 1000.;
+#endif
 	s->solved = solved_count;
 	s->accepted = accepted_count;
 	s->rejected = rejected_count;
@@ -99,15 +131,33 @@ void api_collect_summary(struct api_summary_snapshot *s)
 
 int api_format_summary_binary(const struct api_summary_snapshot *s, char *out, size_t outlen)
 {
-	return snprintf(out, outlen, "NAME=%s;VER=%s;API=%s;"
+	/* Render everything but the trailing '|' first, so a dual suffix can be
+	 * appended before it without breaking the single-output-byte contract. */
+	int n = snprintf(out, outlen, "NAME=%s;VER=%s;API=%s;"
 		"ALGO=%s;GPUS=%d;KHS=%.2f;SOLV=%d;ACC=%d;REJ=%d;"
 		"ACCMN=%.3f;DIFF=%.6f;NETKHS=%.0f;"
-		"POOLS=%u;WAIT=%u;UPTIME=%.0f;TS=%u|",
+		"POOLS=%u;WAIT=%u;UPTIME=%.0f;TS=%u",
 		s->name, s->version, s->api_version,
 		s->algo, s->gpus, s->khs,
 		s->solved, s->accepted, s->rejected,
 		s->accps, s->diff, s->netkhs,
 		s->pools, s->wait_time, s->uptime, s->ts);
+	if (n < 0)
+		return n;
+
+	if (s->dual) {
+		size_t used = (size_t)n < outlen ? (size_t)n : outlen;
+		int m = snprintf(used ? out + used : out, outlen - used,
+			";ALGO2=sha3t;KHS2=%.6f;ACC2=%u;REJ2=%u;RATIO=%u;FUSED_AUTO=%d;COOLING=%d",
+			s->khs2, s->accepted2, s->rejected2, s->fused_ratio,
+			s->fused_auto ? 1 : 0, s->cooling ? 1 : 0);
+		if (m < 0)
+			return m;
+		n += m;
+	}
+
+	if ((size_t)n + 1 < outlen) { out[n] = '|'; out[n+1] = 0; }
+	return n+1;
 }
 
 /* ------------------------------------------------- per-thread (GPU) status */
@@ -431,6 +481,20 @@ json_t *api_build_summary_json(const struct api_summary_snapshot *s)
 	json_object_set_new(pools_o, "active", json_integer(cur_pooln));
 	json_object_set_new(pools_o, "wait_time_s", json_integer(s->wait_time));
 	json_object_set_new(o, "pools", pools_o);
+
+	if (s->dual) {
+		json_t *dual = json_object();
+		if (dual) {
+			json_object_set_new(dual, "algo", json_string("sha3t"));
+			json_object_set_new(dual, "hashrate_hs", json_real(s->khs2 * 1000.0));
+			json_object_set_new(dual, "accepted", json_integer((json_int_t) s->accepted2));
+			json_object_set_new(dual, "rejected", json_integer((json_int_t) s->rejected2));
+			json_object_set_new(dual, "fused_ratio", json_integer((json_int_t) s->fused_ratio));
+			json_object_set_new(dual, "fused_auto", json_boolean(s->fused_auto));
+			json_object_set_new(dual, "cooling", json_boolean(s->cooling));
+			json_object_set_new(o, "dual", dual);
+		}
+	}
 
 	return o;
 }

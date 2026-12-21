@@ -49,6 +49,11 @@ struct api_summary_snapshot {
 	uint32_t wait_time;
 	double uptime;
 	uint32_t ts;
+	bool dual;               /* secondary (dual) algo active */
+	double khs2;             /* secondary algo hashrate, kH/s */
+	uint32_t accepted2, rejected2;
+	unsigned fused_ratio;    /* SHA3t nonces per Verthash nonce */
+	bool fused_auto, cooling;
 };
 
 /* ------------------------------------------------- per-thread (GPU) status */

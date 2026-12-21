@@ -17,6 +17,7 @@ extern "C" {
 }
 
 #include "cuda/helper.cuh"
+#include "cuda/dual_stream.cuh"
 #include "cuda/keccak_device.cuh"
 
 extern bool keccak_device_selftest(int thr_id);
@@ -30,8 +31,8 @@ extern bool keccak_device_selftest(int thr_id);
 #else
 #define BPM 5
 #endif
-#define NPT 1   /* nonces per thread; the kernel below assumes exactly one */
-static_assert(NPT == 1, "kernel handles one nonce per thread: raise the grid, not NPT");
+#define NPT 1   /* full-grid launch sizing */
+static_assert(NPT == 1, "grid stride handles additional nonces");
 #define NBN 2
 
 static uint32_t *d_sha3t_nonces[MAX_GPUS];
@@ -50,8 +51,9 @@ void sha3t_gpu_hash_80(uint32_t threads, uint32_t startNonce,
 	uint32_t thread = blockDim.x * blockIdx.x + threadIdx.x;
 	uint2 s[25], t[5], v, w, u[5];
 
-	/* one nonce per thread; the grid rounds up, so this drops the ragged tail */
-	if (thread < threads) {
+	// In dual mode a small grid leaves room for Verthash blocks on each SM.
+	// A full grid still visits just one nonce per thread.
+	for (; thread < threads; thread += blockDim.x * gridDim.x) {
 		const uint32_t nounce = startNonce + thread;
 		/* -- round 1: 80-byte header -> 32-byte hash1 --------------------------
 		 *
@@ -151,13 +153,22 @@ __host__
 void sha3t_cpu_hash_80(int thr_id, uint32_t threads, uint32_t startNonce,
                        uint32_t *resNonces, const uint2 highTarget)
 {
-	const dim3 grid((threads + (NPT * TPB) - 1) / (NPT * TPB));
+	unsigned blocks = (threads + (NPT * TPB) - 1) / (NPT * TPB);
+#ifdef __linux__
+	if (dual_stream_mode) {
+		extern unsigned dual_blocks_per_sm;
+		unsigned limit = dual_blocks_per_sm * device_mpcount[device_map[thr_id]];
+		if (limit && limit < blocks) blocks = limit;
+	}
+#endif
+	const dim3 grid(blocks);
 	const dim3 block(TPB);
 
-	sha3t_gpu_hash_80<<<grid, block>>>(threads, startNonce,
+	sha3t_gpu_hash_80<<<grid, block, 0, dual_stream(true)>>>(threads, startNonce,
 	                                    d_sha3t_nonces[thr_id], highTarget);
-	cudaMemcpy(h_sha3t_nonces[thr_id], d_sha3t_nonces[thr_id],
-	           NBN * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+	CUDA_SAFE_CALL(cudaMemcpyAsync(h_sha3t_nonces[thr_id], d_sha3t_nonces[thr_id],
+	           NBN * sizeof(uint32_t), cudaMemcpyDeviceToHost, dual_stream(true)));
+	CUDA_SAFE_CALL(cudaStreamSynchronize(dual_stream(true)));
 	memcpy(resNonces, h_sha3t_nonces[thr_id], NBN * sizeof(uint32_t));
 }
 
@@ -201,8 +212,8 @@ void sha3t_setBlock_80(uint64_t *endiandata)
 	mid[15] = ROTL64(u[1], 10);
 	mid[16] = ROTL64(endiandata[7] ^ u[2], 6);
 
-	CUDA_SAFE_CALL(cudaMemcpyToSymbol(c_sha3t_mid, mid,
-	               17 * sizeof(uint64_t), 0, cudaMemcpyHostToDevice));
+	CUDA_SAFE_CALL(cudaMemcpyToSymbolAsync(c_sha3t_mid, mid,
+	               17 * sizeof(uint64_t), 0, cudaMemcpyHostToDevice, dual_stream(true)));
 
 	uint64_t msg[6];
 	msg[0] = endiandata[9];
@@ -211,8 +222,9 @@ void sha3t_setBlock_80(uint64_t *endiandata)
 	msg[3] = endiandata[5];
 	msg[4] = endiandata[3];
 	msg[5] = endiandata[0];
-	CUDA_SAFE_CALL(cudaMemcpyToSymbol(c_sha3t_msg, msg,
-	               6 * sizeof(uint64_t), 0, cudaMemcpyHostToDevice));
+	CUDA_SAFE_CALL(cudaMemcpyToSymbolAsync(c_sha3t_msg, msg,
+	               6 * sizeof(uint64_t), 0, cudaMemcpyHostToDevice, dual_stream(true)));
+	CUDA_SAFE_CALL(cudaStreamSynchronize(dual_stream(true)));
 }
 
 __host__
@@ -230,7 +242,7 @@ void sha3t_cpu_init(int thr_id)
 __host__
 void sha3t_setOutput(int thr_id)
 {
-	CUDA_SAFE_CALL(cudaMemset(d_sha3t_nonces[thr_id], 0xff, NBN * sizeof(uint32_t)));
+	CUDA_SAFE_CALL(cudaMemsetAsync(d_sha3t_nonces[thr_id], 0xff, NBN * sizeof(uint32_t), dual_stream(true)));
 }
 
 __host__
@@ -239,3 +251,20 @@ void sha3t_cpu_free(int thr_id)
 	cudaFree(d_sha3t_nonces[thr_id]);
 	free(h_sha3t_nonces[thr_id]);
 }
+
+#ifdef __linux__
+extern "C" cudaError_t dual_probe_sha3t(const char **stage, int *arch)
+{
+	cudaFuncAttributes attr = {};
+	void *ptr = nullptr;
+	*stage = "sha3t_gpu_hash_80";
+	cudaError_t err = cudaFuncGetAttributes(&attr, sha3t_gpu_hash_80);
+	if (err != cudaSuccess) return err;
+	*arch = attr.binaryVersion;
+	*stage = "c_sha3t_mid";
+	err = cudaGetSymbolAddress(&ptr, c_sha3t_mid);
+	if (err != cudaSuccess) return err;
+	*stage = "c_sha3t_msg";
+	return cudaGetSymbolAddress(&ptr, c_sha3t_msg);
+}
+#endif

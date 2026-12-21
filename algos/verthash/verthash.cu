@@ -20,6 +20,11 @@ extern "C" {
 #include "miner.h"
 }
 #include "cuda/helper.cuh"
+#include "cuda/dual_stream.cuh"
+#ifdef __linux__
+extern "C" void dual_primary_begin();
+extern "C" void dual_primary_batch(int gpu, uint32_t hashes, bool tuned, double elapsed);
+#endif
 #include "cuda/intensity_autotune.cuh"
 #include "cuda/selftest_gate.cuh"
 
@@ -127,10 +132,10 @@ static bool verthash_selftest_run(int thr_id, uint32_t N, int *mism, bool *negat
 	verthash_cuda_set_header(hw);
 	verthash_cuda_set_mdiv(s_mdiv);
 	verthash_cuda_precompute(d_kstates[thr_id]);
-	cudaMemset(d_results[thr_id], 0, sizeof(uint32_t));
+	cudaMemsetAsync(d_results[thr_id], 0, sizeof(uint32_t), dual_stream());
 	verthash_cuda_hash(d_iohashes[thr_id], d_kstates[thr_id], d_memory[thr_id],
 	                   d_memory_odd[thr_id], hw[18], 0, N, d_results[thr_id], 0xffffffffu);
-	if (cudaDeviceSynchronize() != cudaSuccess) return selftest_cuda_fault();
+	if (cudaStreamSynchronize(dual_stream()) != cudaSuccess) return selftest_cuda_fault();
 
 	gpu = (uint32_t *) malloc(N * 32);
 	if (!gpu) return selftest_cuda_fault();
@@ -185,7 +190,7 @@ static int verthash_cmp_u32(const void *a, const void *b)
 	return (x > y) - (x < y);
 }
 
-extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_nonce, unsigned long *hashes_done)
+extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_nonce, unsigned long *hashes_done, struct timeval *scan_start)
 {
 	uint32_t _ALIGN(64) endiandata[20];
 	uint32_t *pdata = work->data;
@@ -211,18 +216,18 @@ extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_non
 
 	if (!s_init[thr_id]) {
 		cudaSetDevice(dev_id);
-		if (opt_cudaschedule == -1 && gpu_threads == 1) {
+		if (!dual_stream_mode && opt_cudaschedule == -1 && gpu_threads == 1) {
 			cudaDeviceReset();
 			cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
 		}
-		cuda_get_arch(thr_id);
+		if (!dual_stream_mode) cuda_get_arch(thr_id);
 
 		// resident datafile + scratch buffers
 		if (cudaMalloc(&d_memory[thr_id], s_dat_size) != cudaSuccess) {
 			gpulog(LOG_ERR, thr_id, "Verthash: cudaMalloc %zu bytes for datafile failed", s_dat_size);
 			return -1;
 		}
-		cudaMemcpy(d_memory[thr_id], s_dat, s_dat_size, cudaMemcpyHostToDevice);
+		dual_check(cudaMemcpyAsync(d_memory[thr_id], s_dat, s_dat_size, cudaMemcpyHostToDevice, dual_stream()));
 
 		// Second copy shifted 16 bytes, so an odd datafile index reads the same
 		// logical bytes from a 32-byte-aligned address (see cuda_verthash.cu).
@@ -232,8 +237,8 @@ extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_non
 			cudaMemGetInfo(&freemem, &totalmem);
 			if (freemem > s_dat_size + (256u << 20) &&
 			    cudaMalloc(&d_memory_odd[thr_id], s_dat_size) == cudaSuccess) {
-				cudaMemcpy(d_memory_odd[thr_id], s_dat + 16, s_dat_size - 16,
-				           cudaMemcpyHostToDevice);
+				dual_check(cudaMemcpyAsync(d_memory_odd[thr_id], s_dat + 16, s_dat_size - 16,
+				           cudaMemcpyHostToDevice, dual_stream()));
 				gpulog(LOG_INFO, thr_id, "Verthash: 32B-aligned dual buffer enabled (+%zu MB)",
 				       s_dat_size >> 20);
 			} else {
@@ -274,6 +279,14 @@ extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_non
 		}
 	}
 
+#ifdef __linux__
+	// Exclude dataset I/O, GPU allocation and the self-test from the scan rate.
+	if (dual_stream_mode) {
+		gettimeofday(scan_start, NULL);
+		dual_primary_begin();
+	}
+#endif
+
 	// Byteswapped header, the order the CPU oracle consumes. Words 0..18 are
 	// fixed; the raw nonce goes at word 19.
 	for (int k = 0; k < 19; k++)
@@ -299,11 +312,16 @@ extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_non
 		const uint32_t batch = (n + 255u) & ~255u;
 		const double t_batch = tuner_now();
 
-		cudaMemset(d_results[thr_id], 0, sizeof(uint32_t));
+		cudaMemsetAsync(d_results[thr_id], 0, sizeof(uint32_t), dual_stream());
 		verthash_cuda_hash(d_iohashes[thr_id], d_kstates[thr_id], d_memory[thr_id],
 		                   d_memory_odd[thr_id], endiandata[18], pdata[19], batch,
 		                   d_results[thr_id], Htarg);
-		cudaDeviceSynchronize();
+		dual_check(cudaStreamSynchronize(dual_stream()));
+#ifdef __linux__
+		if (dual_stream_mode)
+			dual_primary_batch(thr_id, n, !intensity_tuner_running(&s_tuner[thr_id]),
+		               tuner_now() - t_batch);
+#endif
 
 		uint32_t nres = 0;
 		cudaMemcpy(&nres, d_results[thr_id], sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -367,7 +385,7 @@ extern "C" int scanhash_verthash(int thr_id, struct work *work, uint32_t max_non
 extern "C" void free_verthash(int thr_id)
 {
 	if (!s_init[thr_id]) return;
-	cudaDeviceSynchronize();
+	cudaStreamSynchronize(dual_stream());
 	if (d_memory[thr_id])   { cudaFree(d_memory[thr_id]);   d_memory[thr_id] = NULL; }
 	if (d_memory_odd[thr_id]) { cudaFree(d_memory_odd[thr_id]); d_memory_odd[thr_id] = NULL; }
 	if (d_iohashes[thr_id]) { cudaFree(d_iohashes[thr_id]); d_iohashes[thr_id] = NULL; }

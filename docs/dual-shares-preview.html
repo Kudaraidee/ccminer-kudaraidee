@@ -1,0 +1,38 @@
+<!doctype html><html lang="th"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ccminer · Dual shares</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c1016;color:#e4edf7;font:15px system-ui,sans-serif}main{max-width:1020px;margin:auto;padding:36px 20px}header,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:25px;margin:0}small,p,time{color:#a3b2c5}small{font-size:13px}.tag{color:#ffcb82;border:1px solid #56432a;padding:5px 10px;border-radius:5px}.cards{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:24px 0}article,section{background:#121a24;border:1px solid #293343;border-radius:12px;overflow:hidden}article{padding:18px}b,.vh{color:#73ccff}.sha{color:#ceafff}strong{font-size:27px}article p{margin:8px 0 0}nav{margin:18px 0}button{background:#172231;border:1px solid #34455c;border-radius:6px;padding:7px 13px;color:#ced9e7;font:inherit;cursor:pointer}button[aria-pressed=true]{background:#24496b;border-color:#4781ac;color:white}input{flex:1;accent-color:#73ccff;min-width:100px}.line{padding:12px 16px;border-bottom:1px solid #273345}#log{background:#090e14;height:340px;overflow:auto;padding:12px 16px;font:14px/1.95 ui-monospace,monospace;white-space:pre}i{font-style:normal;color:#6be4ac}footer{font-size:13px;color:#95a5ba;margin-top:16px}output{font:15px monospace}#log div{width:max-content}#log div:hover{background:#182330} @media(max-width:630px){.cards{grid-template-columns:1fr}main{padding:18px 12px}strong{font-size:22px}}
+</style>
+<main><header><h1>ccminer <span style="color:#7f91a7">/</span> Dual shares</h1><small class="tag">ตัวอย่างจาก Log · ไม่ได้ขุดอยู่</small></header>
+<p>GTX 1050 Ti　·　Zpool　·　21 ธ.ค. 2026</p>
+<div class="cards" id="cards"></div>
+<div class="line"><button id="play">▶ เล่นซ้ำ 4×</button><input type="range" id="seek" min="0" aria-label="เวลาใน Log"><output id="clock"></output></div>
+<nav><button data-mode="compact" aria-pressed="true">สรุปทุก 5 วินาที</button><button data-mode="all">ทุก Share</button><button data-mode="reject">เฉพาะ Rejected</button></nav>
+<section><div class="line"><b>Terminal</b><small id="caption"></small></div><div id="log"></div></section>
+<footer>Accepted / Rejected นับแยกตามพูล · ความเร็วด้านบนเป็นค่าล่าสุด · ค่าเฉลี่ยถ่วงตามเวลาขุดคู่ 116.3 วินาที คือ 208.19 kH/s และ 8.54 MH/s<br>diff n/a หมายถึง Log เดิมไม่ได้บันทึกค่าของ Share นี้ เลื่อนแถบเวลาเพื่อดูยอดสะสมในแต่ละช่วง</footer></main>
+<script>
+const rows=[["08:16:30", "rate", 207.74, 0.0, 8.52, 0.0, 5.047], ["08:16:32", "SHA3t", 1, 1, null], ["08:16:32", "SHA3t", 2, 2, null], ["08:16:35", "rate", 211.65, 0.0, 8.68, 2.0, 5.109], ["08:16:37", "SHA3t", 3, 3, null], ["08:16:37", "SHA3t", 4, 4, null], ["08:16:38", "SHA3t", 5, 5, null], ["08:16:41", "rate", 211.06, 0.0, 8.65, 5.0, 5.123], ["08:16:41", "SHA3t", 6, 6, null], ["08:16:43", "SHA3t", 7, 7, null], ["08:16:46", "rate", 210.01, 0.0, 8.61, 7.0, 5.149], ["08:16:48", "SHA3t", 8, 8, null], ["08:16:48", "Verthash", 1, 1, "0.002304"], ["08:16:51", "rate", 205.64, 1.0, 8.43, 8.0, 5.099], ["08:16:51", "SHA3t", 9, 9, null], ["08:16:51", "SHA3t", 10, 10, null], ["08:16:52", "SHA3t", 11, 11, null], ["08:16:56", "rate", 209.52, 1.0, 8.59, 11.0, 5.005], ["08:16:56", "SHA3t", 12, 12, null], ["08:17:01", "rate", 209.47, 1.0, 8.59, 12.0, 5.006], ["08:17:04", "SHA3t", 13, 13, null], ["08:17:06", "rate", 209.21, 1.0, 8.58, 13.0, 5.012], ["08:17:09", "SHA3t", 14, 14, null], ["08:17:11", "rate", 209.11, 1.0, 8.57, 14.0, 5.015], ["08:17:13", "SHA3t", 15, 15, null], ["08:17:15", "SHA3t", 16, 16, null], ["08:17:16", "rate", 208.63, 1.0, 8.55, 16.0, 5.026], ["08:17:19", "Verthash", 2, 2, "0.001508"], ["08:17:21", "rate", 204.24, 2.0, 8.37, 16.0, 5.134], ["08:17:21", "SHA3t", 17, 17, null], ["08:17:26", "rate", 208.27, 2.0, 8.54, 17.0, 5.035], ["08:17:27", "SHA3t", 18, 18, null], ["08:17:31", "rate", 208.48, 2.0, 8.55, 18.0, 5.03], ["08:17:33", "SHA3t", 19, 19, null], ["08:17:36", "rate", 208.45, 2.0, 8.55, 19.0, 5.03], ["08:17:37", "SHA3t", 20, 20, null], ["08:17:37", "Verthash", 3, 3, "0.001162"], ["08:17:38", "SHA3t", 21, 21, null], ["08:17:40", "SHA3t", 22, 22, null], ["08:17:41", "rate", 204.21, 3.0, 8.37, 22.0, 5.135], ["08:17:46", "rate", 208.37, 3.0, 8.54, 22.0, 5.032], ["08:17:51", "rate", 208.38, 3.0, 8.54, 22.0, 5.032], ["08:17:56", "rate", 208.52, 3.0, 8.55, 22.0, 5.029], ["08:17:59", "SHA3t", 23, 23, null], ["08:18:01", "rate", 208.25, 3.0, 8.54, 23.0, 5.035], ["08:18:04", "Verthash", 4, 4, "0.004721"], ["08:18:06", "rate", 204.13, 4.0, 8.37, 23.0, 5.137], ["08:18:09", "Verthash", 5, 5, "0.001312"], ["08:18:11", "rate", 208.46, 5.0, 8.55, 23.0, 5.03], ["08:18:17", "rate", 208.31, 5.0, 8.54, 23.0, 5.034], ["08:18:18", "SHA3t", 24, 24, null], ["08:18:22", "rate", 208.35, 5.0, 8.54, 24.0, 5.033]], $=id=>document.getElementById(id), sec=t=>t.split(':').reduce((s,x)=>60*s+Number(x),0), start=sec(rows[0][0]), seek=$('seek');
+seek.max=sec(rows.at(-1)[0])-start;seek.value=seek.max;
+let mode='compact',timer;
+const pad=(v,n=2)=>String(v).padStart(n), name=i=>i?'SHA3t':'Verthash',color=i=>i?'sha':'vh';
+function draw(){
+const counts=[0,0],rates=[0,0],prev=[0,0],lines=[];
+for(const [t,k,a,b,c,d] of rows){
+if(sec(t)>start+Number(seek.value))break;
+if(k==='rate'){
+rates[0]=a;rates[1]=c;
+if(mode==='compact')lines.push('<time>'+t+'</time>  '+[0,1].map(i=>'<span class="'+color(i)+'">'+name(i)+'</span> '+rates[i].toFixed(2)+(i?' MH/s':' kH/s')+'  <i>A '+pad(counts[i])+'</i>  R 0  (+'+(counts[i]-prev[i])+')').join('  │  '));
+prev[0]=counts[0];prev[1]=counts[1];
+}else{
+const i=Number(k==='SHA3t'); counts[i]=a;
+if(mode==='all')lines.push('<time>['+t+']</time> <span class="'+color(i)+'">['+k.padEnd(8)+']</span> <i>ACCEPTED</i>  A:'+String(a).padEnd(2)+' R:0  diff '+(c||'n/a'));
+}}
+$('clock').textContent=new Date((start+Number(seek.value))*1000).toISOString().slice(11,19);
+$('cards').innerHTML=counts.map((n,i)=>'<article><b class="'+color(i)+'">'+name(i)+'</b><div><strong>'+rates[i].toFixed(2)+'</strong> '+(i?'MH/s':'kH/s')+'</div><p><i>Accepted '+n+'</i>　Rejected 0　'+(n?'100%':'—')+'</p></article>').join('');
+$('caption').textContent=mode==='compact'?'A รับแล้ว · R ปฏิเสธ · (+N) รับเพิ่มจากรอบก่อน':mode==='all'?'เรียงตามเวลาที่พูลตอบรับ':'แสดงเฉพาะงานที่ถูกปฏิเสธ';
+$('log').innerHTML=lines.map(l=>'<div>'+l+'</div>').join('')||(mode==='reject'?'ไม่มี Share ที่ถูกปฏิเสธในช่วงนี้':'กำลังรอ Share แรก');$('log').scrollTop=$('log').scrollHeight;
+}
+function pause(){clearInterval(timer);timer=null;$('play').textContent='▶ เล่นซ้ำ 4×'}
+$('play').onclick=()=>{if(timer)return pause();if(seek.value===seek.max)seek.value=0;draw();$('play').textContent='Ⅱ หยุด';timer=setInterval(()=>{seek.stepUp();draw();if(seek.value===seek.max)pause()},250)};
+seek.oninput=draw;document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll('[data-mode]').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));draw()});draw();
+</script></html>

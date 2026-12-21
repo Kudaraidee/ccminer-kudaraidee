@@ -317,3 +317,138 @@ Credits & donation
 
 Lineage, contributor credits, and the donation address are in
 [CREDITS.txt](CREDITS.txt).
+
+### Experimental Linux dual mining with CUDA streams
+
+After rebuilding, run `./ccminer --dual-check` to initialize GPU 0 and check
+the Verthash and SHA3t kernels and constant symbols without opening a pool
+connection. A successful check prints the selected CUDA architecture for each
+module. It does not launch mining kernels or validate shares. Normal dual startup
+runs the same check on all selected GPUs before loading the dataset.
+
+Run this command with your own pools and credentials.
+
+```sh
+./ccminer -a verthash -d 0 -o stratum+tcp://POOL1:PORT -u WALLET1 -p x \
+  --verthash-data ./verthash.dat --dual-algo sha3t \
+  --dual-url stratum+tcp://POOL2:PORT --dual-user WALLET2 --dual-pass x \
+  --dual-intensity 20 --auto-tune
+```
+
+The Linux binary runs both algorithms in one process with a separate nonblocking
+CUDA stream per worker. No Python launcher is required. The startup log shows
+the PID. GPU scheduling and resource use determine whether kernels overlap.
+Use one primary worker per GPU (e.g. -d 0,1), one Verthash pool and a standard
+Stratum V1 TCP secondary endpoint with a hostname or IPv4 address. Start the
+API with `-b 127.0.0.1:4068 --api-mode both`. The TCP summary reports the
+primary algorithm as KHS/ACC/REJ plus an extra ALGO2 sha3t block: KHS2 in
+kH/s, ACC2, REJ2, RATIO, FUSED_AUTO and COOLING. JSON `GET /api/v1/summary`
+exposes `summary.dual` with `hashrate_hs` in H/s, `accepted`, `rejected`,
+`fused_ratio`, `fused_auto` and `cooling`. Each GPU gets its own SHA3t
+connection. The compact [dual] line shows
+[dual] GPU #0: Verthash ... kH/s A:... R:... | SHA3t ... MH/s A:... R:...,
+aggregate rates from completed batches over the same elapsed time,
+A accepted and R rejected per algorithm. Duty, batch and dt appear only
+when --debug is enabled. With more than one miner thread only one aggregate
+[dual] Total: line appears, summing both algorithms across threads. Per-share lines
+show the algorithm, ACCEPTED or REJECTED, cumulative A/R counts and the
+submitted share difficulty (diff). Each algorithm keeps its own counts
+across reconnects. Missing difficulty is reported as n/a. Command-line
+credentials may be visible to other local users.
+
+Example compact output:
+
+```
+[dual] GPU #0: Verthash 209.33 kH/s A:12 R:1 | SHA3t 8.58 MH/s A:8 R:0
+```
+
+Verthash uses the highest available stream priority and SHA3t the lowest.
+CUDA stream priorities are scheduling hints. Use -i for Verthash and
+--dual-intensity for the SHA3t batch limit (exponent 8–25, default 20).
+The secondary adapts launch size to elapsed time. Only the analysis script estimates
+dt from compact log timestamps. The miner uses a monotonic clock.
+With --auto-tune the miner waits until primary intensity tuning finishes
+and measures a five-second baseline. It starts at 65% requested duty and
+reviews both rates about every five seconds. Verthash takes priority. Use
+--dual-duty 5..100 to set a fixed duty instead. Without either option, both
+start immediately at full duty.
+
+On Linux, enabling `--max-temp` with `--dual-fused` checks the temperature
+every 32768 nonces at `-i 15`. Both streams pause above the limit.
+When `--resume-temp` is set below the limit, mining resumes at or below that
+temperature. The average rates include cooling pauses.
+A resume threshold below the idle temperature can leave mining paused
+indefinitely.
+
+Experimental controls include --dual-blocks (0 for a full grid, 1–8 to cap
+the grid at that many blocks times the SM count) and --dual-reserve (0–8192
+bytes of extra shared memory per Verthash IO block). Both default to zero.
+Ctrl+C stops both algorithms and prints the dual mining summary with
+per-algo average hashrate, accepted and rejected shares. Elapsed time and
+rates exclude pre-selftest initialization.
+
+For an offline GPU benchmark, run from the repository root with a valid dataset.
+
+```sh
+python3 tests/dual_gpu.py ./ccminer /path/to/verthash.dat --seconds 90 --primary 15 >run.log 2>&1
+python3 tests/dual_summary.py run.log
+```
+
+The harness uses local TCP sockets and polls GPU 0 with nvidia-smi, stopping
+at 86 degrees Celsius by default. It checks SHA3t submissions with hashlib.
+Verthash uses its built-in CPU/GPU self-test. The simulated primary pool
+acknowledges submissions without independent verification. The summary weights
+each paired window by duration and excludes the primary-only baseline.
+The earlier two-process supervisor remains available via dual.py.
+
+`tests/dual_summary.py` reads a dual log and reports the weighted average
+Verthash/SHA3t hashrate. It accepts both old log lines (no ``batch``/``dt``
+fields) and new debug lines (``| duty N% batch N dt N.NNN`` with microsecond
+precision).
+
+#### Experimental fused Linux kernel
+
+Use `--dual-fused N` with `-i 15 --dual-intensity 21` (41 is a recommended
+example). Fused mode only runs when `--dual-fused` is given; without it there
+is no fused mode. Without `--auto-tune`, N is a fixed ratio and is unchanged;
+the ratio caps SHA3t work per Verthash nonce. `--dual-fused` no longer
+conflicts with `--auto-tune`: tuning starts at `min(41, N)` with upper bound
+`N` and targets about 206 kH/s Verthash and 8–10 MH/s SHA3t per GPU —
+targets only, no guarantee.
+Each active block assigns four warps to Verthash and one to SHA3t. A
+secondary worker supplies its own job header, threshold and nonce range. The
+two algorithms keep independent CPU share verification and Stratum submission
+paths. A completed kernel contributes to both rate counters in the same
+reporting interval.
+
+The SHA3t intensity also caps the range per launch. Verthash continues alone
+when no secondary range is ready. SHA3t waits for Verthash work. Fused mode
+remains incompatible with fixed duty (`--dual-duty`) and nonzero secondary
+grid limits (`--dual-blocks`). The separate-stream mode remains available by
+omitting the fused option. The temperature cutoff used in benchmarking
+belongs to the external test runner. The fused option itself does not enforce
+a temperature limit.
+
+GTX 1050 Ti example:
+
+```sh
+./ccminer -a verthash -d 0 -o stratum+tcp://POOL1:PORT -u WALLET1 -p x \
+  --verthash-data ./verthash.dat --dual-algo sha3t \
+  --dual-url stratum+tcp://POOL2:PORT --dual-user WALLET2 --dual-pass x \
+  -i 15 --dual-intensity 21 --dual-fused 44 --auto-tune
+```
+
+`--dual-fused 44 --auto-tune` starts at 41. The ratio re-evaluates after five
+accumulated seconds of completed paired batches; unpaired batches and cooling
+time do not count. It decreases by one when Verthash falls below 206 kH/s or
+SHA3t exceeds 10 MH/s per GPU. It increases by one when Verthash is at least
+207 kH/s and SHA3t is below 8 MH/s. The ratio stays within 1 to N. SHA3t is
+notified on resume. The console window and final summary include wall time
+spent cooling, and the real-time API displays zero while paused. Multi-GPU
+retains the original wall-window tuner. `--benchmark` and API control are
+unsupported in fused mode.
+
+RainbowMiner integration: the `Ccminer` class must expose the second (dual
+SHA3t) fields and be configured with both algorithms, Verthash as primary and
+SHA3t as secondary. The miner does not set up pools or wallets automatically;
+both pool URLs and credentials must be provided on the command line.
