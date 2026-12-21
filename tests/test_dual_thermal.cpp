@@ -28,27 +28,24 @@ int main() {
     // Escalation bands by headroom (upper bounds inclusive).
     {
         Thermal t;
-        t.update(89.0, 90.0); // headroom 1 -> band <= 1
+        t.update(89.0, 90.0); // headroom 1 -> hottest band
         assert(t.cap == 2048u);
-        assert(t.delay_ms == 160u);
+        assert(t.delay_ms == 110u);
     }
     {
         Thermal t;
-        t.update(87.0, 90.0); // headroom 3 -> band <= 3
+        t.update(87.0, 90.0); // headroom 3
         assert(t.cap == 4096u);
-        assert(t.delay_ms == 90u);
     }
     {
         Thermal t;
-        t.update(85.0, 90.0); // headroom 5 -> band <= 5
+        t.update(85.0, 90.0); // headroom 5
         assert(t.cap == 8192u);
-        assert(t.delay_ms == 45u);
     }
     {
         Thermal t;
-        t.update(82.0, 90.0); // headroom 8 -> band <= 8
+        t.update(82.0, 90.0); // headroom 8
         assert(t.cap == 16384u);
-        assert(t.delay_ms == 20u);
     }
     {
         Thermal t;
@@ -90,37 +87,35 @@ int main() {
         assert(t.cap == 2048u);
         assert(t.delay_ms == 160u);
 
-        t.update(80.0, 90.0); // 10 >= 1 + 2 -> one band cooler
+        t.update(80.0, 90.0); // one band cooler
         assert(t.cap == 4096u);
-        assert(t.delay_ms == 90u);
 
-        t.update(80.0, 90.0); // 10 >= 3 + 2 -> one band cooler
+        t.update(80.0, 90.0); // one band cooler
         assert(t.cap == 8192u);
-        assert(t.delay_ms == 45u);
 
-        t.update(80.0, 90.0); // 10 >= 5 + 2 -> one band cooler
+        t.update(80.0, 90.0); // one band cooler
         assert(t.cap == 16384u);
-        assert(t.delay_ms == 20u);
 
-        t.update(80.0, 90.0); // 10 >= 8 + 2 -> coolest
+        t.update(80.0, 90.0); // coolest
         assert(t.cap == 32768u);
-        assert(t.delay_ms == 0u);
+        assert(t.delay_ms == 66u);
     }
 
     // Not enough extra headroom: stay in the current band.
     {
         Thermal t;
         t.update(90.0, 90.0); // band 0
-        t.update(88.0, 90.0); // headroom 2: needs >= 3 to leave band 0
         assert(t.cap == 2048u);
         assert(t.delay_ms == 160u);
+        t.update(88.0, 90.0); // headroom 2: stays in band 0
+        assert(t.cap == 2048u);
     }
     {
         Thermal t;
         t.update(87.0, 90.0); // band 1
+        assert(t.cap == 4096u);
         t.update(85.5, 90.0); // headroom 4.5: needs >= 5 to leave band 1
         assert(t.cap == 4096u);
-        assert(t.delay_ms == 90u);
     }
 
     // Headroom below zero (temp above limit) never underflows: hottest band.
@@ -139,7 +134,63 @@ int main() {
         assert(t.delay_ms == 160u);
         t.update(80.0, 90.0); // only one band cooler
         assert(t.cap == 4096u);
-        assert(t.delay_ms == 90u);
+    }
+
+    // Continuous controller: delay varies continuously with headroom,
+    // limit 78 C.
+    {
+        Thermal t;
+        // Headroom 3 C: delay rounds to 24 ms on the first update.
+        t.update(75.0, 78.0);
+        assert(t.delay_ms == 24u);
+
+        // Same temperature again: 36 ms.
+        t.update(75.0, 78.0);
+        assert(t.delay_ms == 36u);
+
+        // Repeated updates converge to 47 ms.
+        for (int i = 0; i < 1000 && t.delay_ms != 47u; ++i) {
+            t.update(75.0, 78.0);
+        }
+        assert(t.delay_ms == 47u);
+    }
+
+    {
+        Thermal t;
+        // Headroom 1 C: delay is at least 110 ms.
+        t.update(77.0, 78.0);
+        assert(t.delay_ms >= 110u);
+    }
+
+    {
+        Thermal t;
+        // Headroom 0 C: immediate escalation to the hottest band.
+        t.update(78.0, 78.0);
+        assert(t.cap == 2048u);
+        assert(t.delay_ms == 160u);
+    }
+
+    {
+        Thermal t;
+        t.update(78.0, 78.0); // hottest: 160 ms
+        assert(t.delay_ms == 160u);
+        // Cooling to 60 C brings the delay to 128 ms.
+        t.update(60.0, 78.0);
+        assert(t.delay_ms == 128u);
+        // Repeated cool updates gradually recover to zero.
+        for (int i = 0; i < 1000 && t.delay_ms != 0u; ++i) {
+            t.update(60.0, 78.0);
+        }
+        assert(t.delay_ms == 0u);
+        assert(t.cap == 32768u);
+    }
+
+    // Invalid reading goes to the hottest band immediately.
+    {
+        Thermal t;
+        t.update(nan, 78.0);
+        assert(t.cap == 2048u);
+        assert(t.delay_ms == 160u);
     }
 
     return 0;

@@ -223,4 +223,24 @@ int main() {
     fused_count(39000000);
     dual_primary_batch(0, 1000000, true, 5.0);
     assert(fused_effective_ratio() == 38);   // 39 -> 38 after thermal limit clears
+
+    // dual::lock_ratio: fixed fused ratio with thermal control retained.
+    dual::lock_ratio = true;
+    automatic = false;
+    ::dual_ratio = 0;
+    // Locked configure is rejected without automatic and without dual_ratio.
+    assert(!configure());                 // automatic == false, dual_ratio == 0
+    automatic = true;
+    assert(!configure());                 // automatic == true, dual_ratio == 0
+    ::dual_ratio = 41;
+    assert(configure() && fused_effective_ratio() == 41);  // locked at exactly 41
+    // Slow paired batches unthrottled over 5 s: legacy wall-time branch
+    // (previous 6 s ago) publishes rates and the locked ratio holds at 41.
+    previous = {Clock::now() - std::chrono::seconds(6),
+                vh_count.load(), sha_count.load()};
+    fused_count(4000000);
+    dual_primary_batch(0, 500000, true, 5.0);
+    assert(fused_effective_ratio() == 41);   // locked ratio unchanged
+    assert(published_vh_hs > 0);
+    assert(published_sha_hs > 0);
 }

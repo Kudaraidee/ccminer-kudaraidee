@@ -457,6 +457,7 @@ Options:\n\
       --dual-intensity=N  SHA3t intensity 8-25 (default 20)\n\
       --dual-reserve=N  Optional shared bytes per Verthash block (0-8192)\n\
       --dual-fused=N    SHA3t nonces per Verthash nonce (1-64)\n\
+      --dual-lock-ratio   Keep --dual-fused N fixed during --auto-tune\n\
       --dual-blocks=N   SHA3t blocks per SM (0 full grid, 1-8 limited)\n\
       --dual-duty=N     Fixed SHA3t duty 5-100 instead of auto tuning\n\
       --auto-tune       Tune SHA3t duty or fused ratio up to --dual-fused N\n\
@@ -643,6 +644,7 @@ struct option options[] = {
 	{ "dual-blocks", 1, NULL, 1407 },
 	{ "dual-reserve", 1, NULL, 1408 },
 	{ "dual-fused", 1, NULL, 1409 },
+	{ "dual-lock-ratio", 0, NULL, 1410 },
 #endif
 	{ "verthash-data", 1, NULL, 1099 },
 	{ "generate-verthash-dat", 0, NULL, 1210 },
@@ -4996,6 +4998,7 @@ void parse_arg(int key, char *arg)
 		dual_ratio = ratio;
 		break;
 	}
+	case 1410: dual_requested = dual::lock_ratio = true; break;
 	case 1408: {
 		char *end;
 		long bytes = strtol(arg, &end, 10);

@@ -6,11 +6,11 @@ namespace dualtune {
 
 // Thermal limiter with stateful hysteresis.
 // Bands (headroom = limit - temp):
-//   headroom <= 1  -> cap 2048,  delay 160 ms   (hottest)
-//   headroom <= 3  -> cap 4096,  delay  90 ms
-//   headroom <= 5  -> cap 8192,  delay  45 ms
-//   headroom <= 8  -> cap 16384, delay  20 ms
-//   cooler         -> cap 32768, delay   0 ms   (coolest)
+//   headroom <= 1  -> cap 2048                 (hottest)
+//   headroom <= 3  -> cap 4096
+//   headroom <= 5  -> cap 8192
+//   headroom <= 8  -> cap 16384
+//   cooler         -> cap 32768                (coolest)
 //
 // Escalation is immediate (may jump several bands toward the hottest in one
 // update). Recovery is limited to one band per update and requires at least
@@ -27,6 +27,7 @@ struct Thermal {
         if (!(temp > 0.0) || !std::isfinite(temp) || !std::isfinite(limit)) {
             band_ = 0;
             applyBand();
+            smooth = delay_ms = 160;
             return;
         }
 
@@ -51,10 +52,22 @@ struct Thermal {
         }
 
         applyBand();
+
+        // Smoothed delay: scales cubically from 160 ms (hottest) to 0 ms
+        // (coolest), with fast attack and slow decay.
+        double x = (9.0 - headroom) / 9.0;
+        if (x < 0.0) x = 0.0;
+        if (x > 1.0) x = 1.0;
+        double target_ms = 160.0 * x * x * x;
+        smooth += (target_ms - smooth) * (target_ms > smooth ? 0.5 : 0.2);
+        if (headroom <= 1.0 && smooth < 110.0) smooth = 110.0;
+        if (headroom <= 0.0) smooth = 160.0;
+        delay_ms = (unsigned)(smooth + 0.5);
     }
 
 private:
     int band_ = 4; // start at the coolest band
+    double smooth = 0.0;
 
     static double upperBound(int band) {
         switch (band) {
@@ -68,11 +81,11 @@ private:
 
     void applyBand() {
         switch (band_) {
-            case 0: cap = 2048u; delay_ms = 160u; break;
-            case 1: cap = 4096u; delay_ms = 90u; break;
-            case 2: cap = 8192u; delay_ms = 45u; break;
-            case 3: cap = 16384u; delay_ms = 20u; break;
-            default: cap = 32768u; delay_ms = 0u; break;
+            case 0: cap = 2048u; break;
+            case 1: cap = 4096u; break;
+            case 2: cap = 8192u; break;
+            case 3: cap = 16384u; break;
+            default: cap = 32768u; break;
         }
     }
 };

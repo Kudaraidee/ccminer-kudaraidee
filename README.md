@@ -448,12 +448,22 @@ spent cooling, and the real-time API displays zero while paused. Multi-GPU
 retains the original wall-window tuner. `--benchmark` and API control are
 unsupported in fused mode.
 
-On Linux with `--max-temp`, NVML thermal adaptive auto-tune reduces the
-per-GPU nonce cap from 32768 to 16384/8192/4096/2048 and inserts a
-20/45/90/160 ms delay respectively as headroom falls to 8/5/3/1 C below
-the limit. Recovery steps one band at a time with 2 C hysteresis. The
-original `--max-temp`/`--resume-temp` pause remains; fan control is
-untouched, and the wall rate includes the delays.
+On Linux with `--max-temp`, NVML thermal adaptive auto-tune replaces the
+fixed delay levels with a continuous delay: at `h` degrees below the
+`--max-temp` target the delay is `160 * clamp((9 - h) / 9, 0, 1)^3` ms,
+smoothed each update, with a 110 ms floor at <= 1 C margin and 160 ms at
+the limit or an invalid sensor. The per-GPU nonce cap bands (32768 down
+to 16384/8192/4096/2048) are unchanged, recovery steps one band at a
+time with 2 C hysteresis. The original `--max-temp`/`--resume-temp`
+pause remains; fan control is untouched, and the wall rate includes the
+delays.
+
+`--dual-lock-ratio` freezes the fused ratio at `--dual-fused N`: with
+`--dual-fused 41 --auto-tune --dual-lock-ratio --max-temp 78 --resume-temp 75`
+the ratio stays exactly 41 while NVML thermal control still adjusts the
+nonce cap and delay around the 78 C target (resume at 75 C). A locked
+reconfiguration is rejected unless both `--auto-tune` and `--dual-fused N`
+are given.
 
 While thermally limited (nonzero delay), the single-GPU fused ratio tuner
 skips that batch so SHA3t is not starved during throttling: the effective

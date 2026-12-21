@@ -21,6 +21,7 @@ static void report_pools(const char *primary)
     applog(LOG_BLUE, "[sha3t] Starting on stratum+tcp://%s:%s", host.c_str(), port.c_str());
 }
 static bool automatic;
+static bool lock_ratio = false;
 static std::atomic<int> duty(100);
 static std::atomic<bool> ready(false);
 static std::atomic<bool> stopping(false);
@@ -168,7 +169,7 @@ extern "C" void dual_primary_batch(int gpu, uint32_t hashes, bool tuned, double 
     // real batch time, so short cool/resume cycles keep their samples instead
     // of being discarded by the five-second wall window; that tuner is skipped
     // for this path and preserved for multi-GPU and elapsed == 0 callers.
-    const bool active_tuner = elapsed > 0.0 && dual_ratio && automatic && opt_n_threads == 1;
+    const bool active_tuner = elapsed > 0.0 && dual_ratio && automatic && opt_n_threads == 1 && !lock_ratio;
     if (active_tuner) {
         static dualtune::ActiveWindow window;
         double primary_khs = 0.0, secondary_mhs = 0.0;
@@ -205,7 +206,7 @@ extern "C" void dual_primary_batch(int gpu, uint32_t hashes, bool tuned, double 
     }
     int d = duty.load();
     if (!opt_quiet) report_window(vh, sha, seconds, d);
-    if (!automatic || active_tuner) return;
+    if (!automatic || active_tuner || lock_ratio) return;
     if (dual_ratio) {
         // Fused auto tune: dual_ratio is the immutable mode and ceiling; tune
         // the effective ratio inside [1, dual_ratio] instead of duty. Hold on
@@ -250,7 +251,8 @@ static bool configure()
     size_t split = url.rfind(':');
     if ((dual_ratio && (fixed_duty || dual_blocks_per_sm)) || (automatic && fixed_duty) || algo != "sha3t" || opt_algo != ALGO_VERTHASH || user.empty() ||
         url.compare(0, prefix.size(), prefix) || split <= prefix.size() ||
-        split == std::string::npos || opt_benchmark || opt_api_control || num_pools != 1)
+        split == std::string::npos || opt_benchmark || opt_api_control || num_pools != 1 ||
+        (lock_ratio && !(automatic && dual_ratio)))
         return false;
     host = url.substr(prefix.size(), split - prefix.size());
     port = url.substr(split + 1);
@@ -263,7 +265,7 @@ static bool configure()
         // Fused auto tune: start the effective ratio at min(N, 41) and let the
         // SHA3t stream start immediately. The tuner moves the effective ratio;
         // dual_ratio stays the immutable mode and ceiling.
-        fused_set_effective_ratio(dual_ratio < 41u ? dual_ratio : 41u);
+        fused_set_effective_ratio(lock_ratio ? dual_ratio : (dual_ratio < 41u ? dual_ratio : 41u));
         ready = true;
     } else
         ready = !automatic;
