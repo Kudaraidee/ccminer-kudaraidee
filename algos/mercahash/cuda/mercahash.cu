@@ -53,6 +53,12 @@ struct Batch {
 		if (max_batch < 8) return cudaErrorMemoryAllocation;
 		capacity = max_batch;
 
+		// Phase 10: Identify GPU architecture for adaptive tuning.
+		tune.arch_major = props.major;
+		tune.arch_minor = props.minor;
+		tune.sm_count = props.multiProcessorCount;
+		tune.arch_identified = true;
+
 		// Load persisted tuning state if available so we skip re-probing on
 		// every process start.
 		char tune_path[512];
@@ -103,6 +109,27 @@ struct Batch {
 		// Round down to multiple of MIX_HASHES (8).
 		b -= b % 8;
 		size = b;
+
+		// Phase 10: Set up configuration candidates if not already explored.
+		// For first launch or when no persisted config state exists.
+		if (tune.num_config_candidates == 0) {
+			// Add default configuration first.
+			tune.add_config_candidate(mh_tune::DEFAULT_CONFIG);
+			// Add architecture-specific variations.
+			// For GP107 (sm_61): try different thread counts.
+			if (props.major == 6 && props.minor == 1) {
+				// Try 64 threads for fill.
+				mh_tune::KernelConfig cfg2 = mh_tune::DEFAULT_CONFIG;
+				cfg2.fill_threads = 64;
+				tune.add_config_candidate(cfg2);
+				// Try 4 hashes/block for bind (128 threads).
+				mh_tune::KernelConfig cfg3 = mh_tune::DEFAULT_CONFIG;
+				cfg3.bind_threads = 128;
+				cfg3.bind_hashes = 4;
+				tune.add_config_candidate(cfg3);
+			}
+		}
+
 		return cudaSuccess;
 	}
 
