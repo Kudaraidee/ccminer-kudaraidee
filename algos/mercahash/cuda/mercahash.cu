@@ -35,6 +35,11 @@ struct Batch {
 	unsigned graph_batch = 0; // batch size the graph was captured for (0 = none)
 	mh_tune::GpuTuneState tune;
 
+	// Phase 10: Current kernel configuration being used.
+	mh_tune::KernelConfig current_config = mh_tune::DEFAULT_CONFIG;
+	bool config_exploring = false;  // true while exploring config candidates
+	unsigned current_config_idx = 0; // index of config being explored
+
 	unsigned capacity;   // total device buffers allocated
 	unsigned size;       // active batch size (<= capacity, auto-tuned)
 	double last_temp_check = 0;   // steady_clock seconds of last temp read
@@ -276,9 +281,8 @@ struct Batch {
 		const unsigned sm_blocks = (unsigned)num_sm * 2u; // 2 blocks/SM for occupancy
 
 		// Stage 2: fill, stride 16384 lines per launch.
-		// Use one full warp (32 threads) per block; keep at least 2 blocks/SM
-		// (min 8 blocks) so all SMs can be fed.
-		constexpr unsigned fill_threads = 32;
+		// Phase 10: Use tuned fill_threads from current_config.
+		const unsigned fill_threads = current_config.fill_threads;
 		const unsigned fill_blocks_req = (n + fill_threads - 1) / fill_threads;
 		const unsigned fill_blocks = max(fill_blocks_req, max(sm_blocks, 8u));
 		for (unsigned i = 0; i < MH_LINE_COUNT; i += 16384) {
@@ -287,19 +291,24 @@ struct Batch {
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
-		// Stage 3: bind, 64 blocks per launch. Each block now processes 8
-		// hashes (256 threads = 8 warps), improving SM occupancy on GP107.
+		// Stage 3: bind, 64 blocks per launch.
+		// Phase 10: Use tuned bind configuration from current_config.
+		const unsigned bind_hashes = current_config.bind_hashes;
+		const unsigned bind_blocks = (n + bind_hashes - 1) / bind_hashes;
+		const unsigned bind_threads = current_config.bind_threads;
 		for (unsigned i = 0; i < MH_BIND_BLOCK_COUNT; i += 64) {
-			research_bind<<<(n + 7) / 8, 256, 0, st>>>(states, pad, n, i, i + 64);
+			research_bind<<<bind_blocks, bind_threads, 0, st>>>(states, pad, n, i, i + 64);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
 
 		// Stage 4: mix, one-based inclusive steps.
-		// Keep at least 1 block/SM so all SMs have work.
-		const unsigned mix_blocks_req = (n + MIX_HASHES - 1) / MIX_HASHES;
+		// Phase 10: Use tuned mix configuration from current_config.
+		const unsigned mix_hashes = current_config.mix_hashes;
+		const unsigned mix_blocks_req = (n + mix_hashes - 1) / mix_hashes;
 		const unsigned mix_blocks = max(mix_blocks_req, sm_blocks);
+		const unsigned mix_threads = current_config.mix_threads;
 		for (unsigned i = 1; i <= 16384; i += 256) {
-			research_mix<<<mix_blocks, MIX_THREADS, 0, st>>>(
+			research_mix<<<mix_blocks, mix_threads, 0, st>>>(
 				states, pad, n, i, i + 255);
 			if ((err = cudaGetLastError()) != cudaSuccess) return err;
 		}
