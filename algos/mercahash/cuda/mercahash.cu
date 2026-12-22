@@ -27,6 +27,10 @@ struct Batch {
 	unsigned char hashes_local_[120 * 32];
 	cudaStream_t streams[2];  // dual streams for H2D/kernel/D2H overlap
 	int stream_idx = 0;       // alternates 0/1 on each scanhash call
+	// CUDA Graph for Phase 8: capture kernel launches once auto-tune settles
+	cudaGraph_t graph = nullptr;
+	cudaGraphExec_t graph_exec = nullptr;
+	unsigned graph_batch = 0; // batch size the graph was captured for (0 = none)
 	mh_tune::GpuTuneState tune;
 
 	unsigned capacity;   // total device buffers allocated
@@ -90,6 +94,9 @@ struct Batch {
 
 	void free_resources()
 	{
+		if (graph_exec) { cudaGraphExecDestroy(graph_exec); graph_exec = nullptr; }
+		if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+		graph_batch = 0;
 		if (streams[0]) { cudaStreamDestroy(streams[0]); streams[0] = nullptr; }
 		if (streams[1]) { cudaStreamDestroy(streams[1]); streams[1] = nullptr; }
 		cudaFree(pad);      pad = nullptr;
@@ -101,12 +108,105 @@ struct Batch {
 		stream_idx = 0;
 	}
 
+	// Phase 8: Capture a CUDA Graph for the given batch size and stream.
+	// Replays all kernel launches + memcpys as a single graph exec to reduce
+	// CPU launch overhead (146 kernel launches per batch on GTX 1050 Ti).
+	cudaError_t capture_graph(cudaStream_t st, unsigned n)
+	{
+		using namespace mh_v2;
+		if (n == 0 || n > size) return cudaErrorInvalidValue;
+
+		// Destroy existing graph if any.
+		if (graph_exec) { cudaGraphExecDestroy(graph_exec); graph_exec = nullptr; }
+		if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+		graph_batch = 0;
+
+		cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
+		if (err != cudaSuccess) return err;
+
+		// H2D headers (async).
+		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, st);
+		if (err != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+
+		// Stage 1: init
+		mh_init<<<n, 32, 0, st>>>(input, states, n);
+		if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+
+		// Query GPU SM count so launch configs scale across architectures.
+		int dev_idx;
+		cudaGetDevice(&dev_idx);
+		int num_sm = 0;
+		cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev_idx);
+		const unsigned sm_blocks = (unsigned)num_sm * 2u; // 2 blocks/SM for occupancy
+
+		// Stage 2: fill, stride 16384 lines per launch.
+		constexpr unsigned fill_threads = 32;
+		const unsigned fill_blocks_req = (n + fill_threads - 1) / fill_threads;
+		const unsigned fill_blocks = max(fill_blocks_req, max(sm_blocks, 8u));
+		for (unsigned i = 0; i < MH_LINE_COUNT; i += 16384) {
+			research_fill<<<fill_blocks, fill_threads, 0, st>>>(
+				states, pad, n, i, i + 16384);
+			if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+		}
+
+		// Stage 3: bind, 64 blocks per launch.
+		for (unsigned i = 0; i < MH_BIND_BLOCK_COUNT; i += 64) {
+			research_bind<<<(n + 7) / 8, 256, 0, st>>>(states, pad, n, i, i + 64);
+			if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+		}
+
+		// Stage 4: mix, one-based inclusive steps.
+		const unsigned mix_blocks_req = (n + MIX_HASHES - 1) / MIX_HASHES;
+		const unsigned mix_blocks = max(mix_blocks_req, sm_blocks);
+		for (unsigned i = 1; i <= 16384; i += 256) {
+			research_mix<<<mix_blocks, MIX_THREADS, 0, st>>>(
+				states, pad, n, i, i + 255);
+			if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+		}
+
+		// Stage 5: final
+		mh_final<<<n, 32, 0, st>>>(input, states, pad, output, n, 0, 0);
+		if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+
+		// D2H hashes (async).
+		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, st);
+		if (err != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
+
+		// End capture and instantiate.
+		cudaGraph_t raw_graph = nullptr;
+		err = cudaStreamEndCapture(st, &raw_graph);
+		if (err != cudaSuccess) return err;
+		graph = raw_graph;
+
+		err = cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0);
+		if (err != cudaSuccess) return err;
+
+		graph_batch = n;
+		return cudaSuccess;
+	}
+
 	cudaError_t run(unsigned n, int thr, cudaStream_t st)
 	{
 		using namespace mh_v2;
 		if (n == 0 || n > size) return cudaErrorInvalidValue;
 
 		cudaError_t err;
+
+		// Phase 8: Use CUDA Graph if available and batch size matches.
+		// Graph exec replaces 146 individual kernel launches per batch,
+		// reducing CPU launch overhead (significant on GTX 1050 Ti).
+		if (graph_exec && graph_batch == n) {
+			cudaEventRecord(tune.stage_ev[0], st);
+			err = cudaGraphLaunch(graph_exec, st);
+			if (err != cudaSuccess) return err;
+			cudaEventRecord(tune.stage_ev[1], st);
+			cudaStreamSynchronize(st);
+			float ms = 0.0f;
+			cudaEventElapsedTime(&ms, tune.stage_ev[0], tune.stage_ev[1]);
+			double elapsed = ms / 1000.0;
+			tune.record(size, elapsed, n);
+			return cudaSuccess;
+		}
 
 		// Bracket the entire batch with GPU events for accurate timing.
 		cudaEventRecord(tune.stage_ev[0], st);
@@ -324,6 +424,18 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 			if (next != 0 && next != b.size) {
 				b.size = next;
 				gpulog(LOG_INFO, thr, "MercaHash V2 tune -> batch=%u", b.size);
+			}
+			// Phase 8: Capture CUDA Graph after auto-tune exploration settles
+			// on a fixed batch size. Graph exec replaces 146 kernel launches
+			// per batch, reducing CPU launch overhead on GTX 1050 Ti.
+			if (!b.graph_exec && b.tune.explored && n == b.size) {
+				cudaError_t gerr = b.capture_graph(st, b.size);
+				if (gerr == cudaSuccess) {
+					gpulog(LOG_INFO, thr, "MercaHash V2: CUDA Graph captured for batch=%u", b.size);
+				} else {
+					gpulog(LOG_ERR, thr, "MercaHash V2: CUDA Graph capture failed: %s",
+					       cudaGetErrorString(gerr));
+				}
 			}
 			// Persist tuning state once exploration is complete so future
 			// runs skip the probing phase entirely. Only write once.
