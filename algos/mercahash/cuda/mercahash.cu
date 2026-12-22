@@ -22,11 +22,13 @@ struct Batch {
 	// Device buffers allocated for `capacity` (max that fits in VRAM).
 	unsigned char *input, *output;
 	mh_v2::mh_u64 *states, *pad;
-	// Staging host buffers (max 120 entries).
-	unsigned char headers_local_[120 * 80];
-	unsigned char hashes_local_[120 * 32];
+	// Phase 9: Pinned host buffers for double buffering (2 sets, one per stream).
+	unsigned char *headers_pinned[2];
+	unsigned char *hashes_pinned[2];
 	cudaStream_t streams[2];  // dual streams for H2D/kernel/D2H overlap
 	int stream_idx = 0;       // alternates 0/1 on each scanhash call
+	cudaEvent_t stream_events[2];  // completion event per stream
+	bool stream_pending[2];        // whether a batch is in-flight on each stream
 	// CUDA Graph for Phase 8: capture kernel launches once auto-tune settles
 	cudaGraph_t graph = nullptr;
 	cudaGraphExec_t graph_exec = nullptr;
@@ -81,6 +83,18 @@ struct Batch {
 		if ((err = cudaStreamCreate(&streams[0])) != cudaSuccess) return err;
 		if ((err = cudaStreamCreate(&streams[1])) != cudaSuccess) return err;
 
+		// Phase 9: Allocate pinned host memory for double buffering.
+		for (int i = 0; i < 2; ++i) {
+			if ((err = cudaMallocHost(&headers_pinned[i], 120 * 80)) != cudaSuccess) return err;
+			if ((err = cudaMallocHost(&hashes_pinned[i], 120 * 32)) != cudaSuccess) {
+				cudaFreeHost(headers_pinned[i]);
+				headers_pinned[i] = nullptr;
+				return err;
+			}
+			stream_pending[i] = false;
+			if ((err = cudaEventCreateWithFlags(&stream_events[i], cudaEventDisableTiming)) != cudaSuccess) return err;
+		}
+
 		// Start at the best-known batch, clamped to capacity. First launch:
 		// tune.best_idx == 0 with no samples -> best_batch returns 8.
 		unsigned b = tune.best_batch(capacity);
@@ -94,6 +108,13 @@ struct Batch {
 
 	void free_resources()
 	{
+		// Phase 9: Free pinned memory and events.
+		for (int i = 0; i < 2; ++i) {
+			if (headers_pinned[i]) { cudaFreeHost(headers_pinned[i]); headers_pinned[i] = nullptr; }
+			if (hashes_pinned[i]) { cudaFreeHost(hashes_pinned[i]); hashes_pinned[i] = nullptr; }
+			if (stream_events[i]) { cudaEventDestroy(stream_events[i]); stream_events[i] = nullptr; }
+			stream_pending[i] = false;
+		}
 		if (graph_exec) { cudaGraphExecDestroy(graph_exec); graph_exec = nullptr; }
 		if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
 		graph_batch = 0;
@@ -111,7 +132,8 @@ struct Batch {
 	// Phase 8: Capture a CUDA Graph for the given batch size and stream.
 	// Replays all kernel launches + memcpys as a single graph exec to reduce
 	// CPU launch overhead (146 kernel launches per batch on GTX 1050 Ti).
-	cudaError_t capture_graph(cudaStream_t st, unsigned n)
+	// Phase 9: stream_idx selects the pinned host buffer set for double buffering.
+	cudaError_t capture_graph(cudaStream_t st, unsigned n, int stream_idx)
 	{
 		using namespace mh_v2;
 		if (n == 0 || n > size) return cudaErrorInvalidValue;
@@ -124,8 +146,8 @@ struct Batch {
 		cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
 		if (err != cudaSuccess) return err;
 
-		// H2D headers (async).
-		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, st);
+		// H2D headers (async). Phase 9: use pinned buffer for this stream.
+		err = cudaMemcpyAsync(input, headers_pinned[stream_idx], n * 80, cudaMemcpyHostToDevice, st);
 		if (err != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
 
 		// Stage 1: init
@@ -168,8 +190,8 @@ struct Batch {
 		mh_final<<<n, 32, 0, st>>>(input, states, pad, output, n, 0, 0);
 		if ((err = cudaGetLastError()) != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
 
-		// D2H hashes (async).
-		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, st);
+		// D2H hashes (async). Phase 9: use pinned buffer for this stream.
+		err = cudaMemcpyAsync(hashes_pinned[stream_idx], output, n * 32, cudaMemcpyDeviceToHost, st);
 		if (err != cudaSuccess) { cudaStreamEndCapture(st, nullptr); return err; }
 
 		// End capture and instantiate.
@@ -185,7 +207,7 @@ struct Batch {
 		return cudaSuccess;
 	}
 
-	cudaError_t run(unsigned n, int thr, cudaStream_t st)
+	cudaError_t run(unsigned n, int thr, cudaStream_t st, int stream_idx)
 	{
 		using namespace mh_v2;
 		if (n == 0 || n > size) return cudaErrorInvalidValue;
@@ -211,8 +233,8 @@ struct Batch {
 		// Bracket the entire batch with GPU events for accurate timing.
 		cudaEventRecord(tune.stage_ev[0], st);
 
-		// H2D headers (async).
-		err = cudaMemcpyAsync(input, headers_local_, n * 80, cudaMemcpyHostToDevice, st);
+		// H2D headers (async). Phase 9: use pinned buffer for this stream.
+		err = cudaMemcpyAsync(input, headers_pinned[stream_idx], n * 80, cudaMemcpyHostToDevice, st);
 		if (err != cudaSuccess) return err;
 
 		// Stage 1: init
@@ -259,8 +281,8 @@ struct Batch {
 		mh_final<<<n, 32, 0, st>>>(input, states, pad, output, n, 0, 0);
 		if ((err = cudaGetLastError()) != cudaSuccess) return err;
 
-		// D2H hashes (async).
-		err = cudaMemcpyAsync(hashes_local_, output, n * 32, cudaMemcpyDeviceToHost, st);
+		// D2H hashes (async). Phase 9: use pinned buffer for this stream.
+		err = cudaMemcpyAsync(hashes_pinned[stream_idx], output, n * 32, cudaMemcpyDeviceToHost, st);
 		if (err != cudaSuccess) return err;
 
 		cudaEventRecord(tune.stage_ev[1], st);
@@ -286,15 +308,16 @@ struct Batch {
 			"921ed70fbd12e3cd51f03e34bfed923cc96e874ad22b05379c6ae14c610c8ede"
 		};
 		for (unsigned p = 0; p < size; ++p) {
-			unsigned char *h = headers_local_ + 80 * p;
+			unsigned char *h = headers_pinned[stream_idx] + 80 * p;
 			unsigned k = p % 7;
 			for (unsigned j = 0; j < 80; ++j)
 				h[j] = k == 0 ? 0 : k == 1 ? j : k == 2 ? 255 : (j * 37 + 11) & 255;
 			if (k >= 4) le32enc(h + 76, k - 3);
 		}
 		cudaStream_t st = streams[stream_idx];
+		int si = stream_idx;
 		stream_idx = 1 - stream_idx;
-		cudaError_t err = run(size, thr, st);
+		cudaError_t err = run(size, thr, st, si);
 		if (err != cudaSuccess) {
 			gpulog(LOG_ERR, thr, "MercaHash V2 selftest: %s", cudaGetErrorString(err));
 			return false;
@@ -302,7 +325,7 @@ struct Batch {
 		for (unsigned p = 0; p < size; ++p) {
 			char hex[65];
 			for (unsigned j = 0; j < 32; ++j)
-				sprintf(hex + 2 * j, "%02x", hashes_local_[p * 32 + j]);
+				sprintf(hex + 2 * j, "%02x", hashes_pinned[si][p * 32 + j]);
 			if (strcmp(hex, vectors[p % 7])) {
 				gpulog(LOG_ERR, thr, "MercaHash V2 vector %u mismatch: %s", p % 7, hex);
 				return false;
@@ -370,7 +393,7 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 		// ccminer increments the last scanned nonce before the next call.
 		unsigned n = last - first >= b.size ? b.size : last - first + 1;
 		for (unsigned i = 0; i < n; ++i) {
-			unsigned char *h = b.headers_local_ + 80 * i;
+			unsigned char *h = b.headers_pinned[b.stream_idx] + 80 * i;
 			for (unsigned j = 0; j < 19; ++j) be32enc(h + 4 * j, w->data[j]);
 			be32enc(h + 76, first + i);
 		}
@@ -414,8 +437,9 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 			}
 		}
 		cudaStream_t st = b.streams[b.stream_idx];
+		int si = b.stream_idx;
 		b.stream_idx = 1 - b.stream_idx;
-		err = b.run(n, thr, st);
+		err = b.run(n, thr, st, si);
 		if (err == cudaSuccess) {
 			// Auto-tune: after each completed scan, probe a new batch size
 			// until all candidates are measured. Changing `size` does NOT
@@ -429,7 +453,7 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 			// on a fixed batch size. Graph exec replaces 146 kernel launches
 			// per batch, reducing CPU launch overhead on GTX 1050 Ti.
 			if (!b.graph_exec && b.tune.explored && n == b.size) {
-				cudaError_t gerr = b.capture_graph(st, b.size);
+				cudaError_t gerr = b.capture_graph(st, b.size, si);
 				if (gerr == cudaSuccess) {
 					gpulog(LOG_INFO, thr, "MercaHash V2: CUDA Graph captured for batch=%u", b.size);
 				} else {
@@ -451,7 +475,7 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 			}
 			for (unsigned i = 0; i < n; ++i) {
 				uint32_t hash[8];
-				memcpy(hash, b.hashes_local_ + 32 * i, sizeof(hash));
+				memcpy(hash, b.hashes_pinned[si] + 32 * i, sizeof(hash));
 				w->data[19] = first + i;
 				*done = i + 1;
 				if (hash[7] > w->target[7] || !fulltest(hash, w->target)) continue;
