@@ -24,8 +24,30 @@ int main()
     using namespace mh_runtime;
     using namespace std::chrono;
     const Clock::time_point zero{};
+    // Exercise the real startup ramp before testing steady-state limits.
+    auto ramp = [&](Thermal &card) {
+        card.update(65, 78, 0, zero - seconds(40));
+        assert(card.duty == 40 && card.batch_cap() == 16);
+        for (int i = 1; i <= 40; ++i) {
+            const auto now = zero - seconds(40 - i);
+            const int prior = card.duty;
+            const unsigned batch = card.batch_cap();
+            card.record_batch(now - milliseconds(90), now, 0, batch > 96 ? 96 : batch);
+            card.update(65, 78, 0, now);
+            assert(card.duty <= prior + 5);
+            if (card.batch_cap() > batch) {
+                assert(card.batch_cap() == Thermal::larger(batch));
+                assert(card.duty <= prior);
+            }
+            if (i == 1) assert(card.duty == 40);
+            if (i < 3) assert(card.batch_cap() == 16);
+            if (i == 3) assert(card.batch_cap() == 24);
+            if (i == 8) assert(card.batch_cap() == 32);
+        }
+        assert(card.duty == 100 && card.batch_cap() == UINT32_MAX);
+    };
     Thermal t;
-    t.update(65, 78, 0, zero);
+    ramp(t);
     assert(t.duty == 100);
     t.update(70, 78, 0, zero);
     assert(t.duty == 95);
@@ -34,11 +56,11 @@ int main()
     t.record_batch(zero, zero + milliseconds(190), 0.030, 96);
     assert(std::abs(duration<double>(t.next_scan() - zero).count() - 0.2) < 1e-6);
     t.update(75, 78, 0, zero);
-    assert(t.duty == 65 && t.last_nonce(0, 95) == 95);
+    assert(t.duty == 65 && t.last_nonce(0, 95) == 31);
     t.update(76, 78, 0, zero);
     assert(t.duty == 50 && t.last_nonce(0, 95) == 31);
     t.update(77, 78, 0, zero);
-    assert(t.duty == 30 && t.last_nonce(0, 95) == 15);
+    assert(t.duty == 20 && t.last_nonce(0, 95) == 15);
     t.update(78, 78, 0, zero);
     assert(t.cooling && !t.duty && !t.batch_cap());
     t.update(0, 78, 0, zero);
@@ -46,9 +68,9 @@ int main()
     t.update(76, 78, 0, zero);
     assert(t.cooling && !t.duty);
     t.update(75, 78, 0, zero);
-    assert(!t.cooling && t.duty == 25 && t.batch_cap() == 16);
+    assert(!t.cooling && t.duty == 15 && t.batch_cap() == 16);
     t.update(73, 78, 0, zero + milliseconds(1999));
-    assert(t.duty == 25 && t.batch_cap() == 16);
+    assert(t.duty == 15 && t.batch_cap() == 16);
     // No recovery on a timer alone. Five seconds of completed, fast
     // batches with thermal headroom allow exactly one tier of growth.
     for (int i = 2; i <= 5; ++i) {
@@ -57,7 +79,7 @@ int main()
         t.update(73, 78, 0, now);
         assert(t.batch_cap() == (i < 5 ? 16u : 24u));
     }
-    assert(t.duty == 30);
+    assert(t.duty == 15);
     t.update(73, 78, 0, zero + seconds(5));
     assert(t.batch_cap() == 24);
     t.update(73, 78, 0, zero + seconds(20));
@@ -65,26 +87,27 @@ int main()
 
     // Allocation and CPU verification must not look like a slow GPU.
     Thermal timing;
-    timing.update(65, 78, 0, zero);
+    ramp(timing);
+    timing.scanned = false;
     timing.record_batch(zero, zero + milliseconds(400), 0, 96);
-    timing.update(74, 78, 0, zero + milliseconds(400));
+    timing.update(73, 78, 0, zero + milliseconds(400));
     assert(timing.batch_cap() == UINT32_MAX);
     timing.record_batch(zero + milliseconds(400), zero + milliseconds(540), 0.05, 96);
-    timing.update(74, 78, 0, zero + milliseconds(540));
+    timing.update(73, 78, 0, zero + milliseconds(540));
     assert(timing.batch_cap() == UINT32_MAX);
-    timing.record_batch(zero + milliseconds(540), zero + milliseconds(670), 0, 96);
-    timing.update(74, 78, 0, zero + milliseconds(670));
+    timing.record_batch(zero + milliseconds(540), zero + milliseconds(710), 0, 96);
+    timing.update(73, 78, 0, zero + milliseconds(710));
     assert(timing.batch_cap() == 64);
-    timing.update(74, 78, 0, zero + milliseconds(690));
+    timing.update(73, 78, 0, zero + milliseconds(720));
     assert(timing.batch_cap() == 64);
-    timing.record_batch(zero + milliseconds(700), zero + milliseconds(800), 0, 64);
-    timing.update(75, 78, 0, zero + milliseconds(800));
+    timing.record_batch(zero + milliseconds(730), zero + milliseconds(900), 0, 64);
+    timing.update(73, 78, 0, zero + milliseconds(900));
     assert(timing.batch_cap() == 48);
 
     // The last few cycles in the 1050 Ti log ran for 9 seconds, then
     // cooled for 35 seconds. Remember the trip across the entire pause.
     Thermal cycles;
-    cycles.update(65, 78, 0, zero);
+    ramp(cycles);
     for (int i = 0; i < 5; ++i) {
         auto trip = zero + seconds(1 + i*44);
         cycles.update(78, 78, 0, trip);
@@ -109,7 +132,7 @@ int main()
 
     // A rise of two degrees in a second cuts duty even before the limit.
     Thermal trend;
-    trend.update(68, 78, 0, zero);
+    ramp(trend);
     trend.update(72, 78, 0, zero + milliseconds(900));
     trend.update(70, 78, 0, zero + seconds(1));
     assert(trend.duty == 85);
@@ -122,7 +145,7 @@ int main()
 
     Thermal warm;
     warm.update(74, 78, 0, zero);
-    assert(warm.duty == 55 && warm.batch_cap() == 16);
+    assert(warm.duty == 40 && warm.batch_cap() == 16);
     warm.update(0, 78, 0, zero);
     assert(!warm.duty && warm.missing);
     warm.update(72, 78, 0, zero + seconds(1));
@@ -180,7 +203,7 @@ int main()
     }
     assert(hot.trial.accepted);
     scan(hot, 19, 90, 77);
-    assert(hot.batch_cap() == 8 && hot.duty == 15);
+    assert(hot.batch_cap() == 16 && hot.duty == 15);
     scan(slow, 11, 101, 76);
     assert(!slow.trial.probing && slow.batch_cap() == 8);
     for (int i = 12; i < 41; ++i) {
@@ -237,6 +260,28 @@ int main()
     assert(pascal.cooling);
     pascal.update(75, 78, 0, zero + seconds(84));
     assert(!pascal.cooling && pascal.batch_cap() <= 16);
+
+    // Reproduce the V6 32 -> 16 -> 8 failure at 77 C: ordinary 89 ms
+    // scans should stay at 16, even at the minimum duty.
+    Thermal trace77;
+    trace77.update(72, 78, 0, zero);
+    for (int i = 1; i <= 9; ++i) scan(trace77, i, 90, 72);
+    assert(trace77.batch_cap() == 32);
+    for (int i = 10; i <= 90; ++i) {
+        scan(trace77, i, 89, i % 3 ? 77 : 76);
+        assert(trace77.batch_cap() == 16 && trace77.duty <= 20);
+    }
+    assert(trace77.duty == 15);
+    Thermal stalled = trace77;
+    for (int i = 91; i <= 94; ++i) scan(stalled, i, 110, 77);
+    assert(stalled.batch_cap() == 8 && stalled.reduction);
+    scan(trace77, 91, 89, 78);
+    assert(trace77.cooling && !trace77.batch_cap() && !trace77.duty);
+    Thermal hot_start;
+    hot_start.update(77, 78, 0, zero);
+    assert(hot_start.duty == 20 && hot_start.batch_cap() == 16);
+    hot_start.update(78, 78, 0, zero + milliseconds(100));
+    assert(!hot_start.duty && hot_start.cooling);
 
     Rolling rates;
     char report[160];

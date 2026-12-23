@@ -3015,7 +3015,7 @@ static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::M
 		temp = gpu_temp(&thr_info[thr].gpu);
 #endif
 		if (!control.initialized && !control.missing && !control.cooling)
-			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V6, limit %.1f C", limit);
+			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V7, limit %.1f C", limit);
 		const int previous = control.duty;
 		const unsigned previous_cap = control.batch_cap();
 		const bool missing = control.missing;
@@ -3095,7 +3095,7 @@ static void mercahash_summary()
 		if (session.valid_seconds > 0)
 			snprintf(temperatures, sizeof(temperatures), "avg %.1f C, peak %.0f C",
 			         session.degree_seconds / session.valid_seconds, session.peak_temp);
-		gpulog(LOG_NOTICE, i, "MercaHash V6 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
+		gpulog(LOG_NOTICE, i, "MercaHash V7 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
 		       session.average(now), session.total, session.elapsed(now), session.pauses,
 		       session.cooling_seconds(now), temperatures);
 		gpulog(LOG_NOTICE, i, "%s", report);

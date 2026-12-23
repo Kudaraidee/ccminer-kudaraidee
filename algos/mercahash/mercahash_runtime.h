@@ -151,13 +151,13 @@ struct Thermal {
             }
             cooling = false;
             initialized = true;
-            duty = restarting ? 40 : margin <= 8 ? 55 : 100;
-            if (restarting || margin <= 4) {
-                burst = 16;
-                reduction = restarting ? "cooling recovery" : "warm start";
-            }
-            next_raise = now + seconds(restarting ? 2 : 1);
-            next_grow = now + seconds(restarting ? 5 : 2);
+            // A cool sensor at launch does not predict the temperature
+            // after the first few scans. Start below the cached tuned size.
+            duty = margin <= 2 ? 25 : 40;
+            burst = 16;
+            reduction = restarting ? "cooling recovery" : "gradual start";
+            next_raise = now + seconds(2);
+            next_grow = now + seconds(restarting ? 5 : 3);
             sample_start = rising_until = now;
             peak = previous_peak = temp;
             next_cut = next_learn = now + seconds(5);
@@ -179,7 +179,7 @@ struct Thermal {
         // Do not increase both batch and duty during the comparison.
         const bool eligible = margin >= 2 && !rising && !gap;
         if (!eligible || burst > 16) {
-            if (!eligible && (trial.probing || (trial.accepted && (margin <= 1 || gap)))) {
+            if (!eligible && (trial.probing || (trial.accepted && gap))) {
                 burst = 8;
                 reduction = gap ? "sensor gap during trial" : margin <= 1 ? "trial near thermal limit" : "rapid rise during trial";
             }
@@ -212,10 +212,10 @@ struct Thermal {
             next_learn = now + seconds(5);
         }
 
-        int cap = margin <= 1 ? 30 : margin <= 2 ? 50 :
+        int cap = margin <= 1 ? 20 : margin <= 2 ? 50 :
                   margin <= 3 ? 65 : margin <= 4 ? 80 :
                   margin <= 6 ? 90 : margin <= 8 ? 95 : 100;
-        if (rising && margin <= 8) cap -= 10;
+        if (rising && margin <= 8) cap = cap > 25 ? cap - 10 : 15;
         if (learned < cap) cap = learned;
         if (low_recovery && margin < 3) cap = 20;
         else if (low_recovery && cap < 20) cap = 20;
@@ -228,7 +228,10 @@ struct Thermal {
                           (burst == UINT32_MAX || measured_count == burst);
         const bool slow = full && margin <= 8 && measured_ms > budget_ms;
         const bool preferred = measured_count >= 16 && measured_count <= 32;
-        const bool critical = margin <= 1 || measured_ms > 150;
+        // At 77 C the 16-hash scan on Pascal takes ~89 ms even at low
+        // duty. A single scan above 40 ms is not evidence of overheating.
+        // Keep the 16 ceiling and reduce duty first. Trips still bypass this.
+        const bool critical = measured_ms > 150;
         const bool pressure = slow && preferred && !critical && !trial.probing;
         if (gap || (fresh && (!pressure || measured_ms <= 100))) slow_scans = 0;
         if (pressure && !gap) {
@@ -247,6 +250,7 @@ struct Thermal {
         }
         const bool persistent = slow_scans >= 3 && now - pressure_since >= seconds(3);
         if (now < duty_hold && held_duty < cap) cap = held_duty;
+        const int before_duty = duty;
         if (duty > cap) {
             duty = cap;
             next_raise = now + seconds(2);
@@ -258,14 +262,12 @@ struct Thermal {
             next_raise = now + seconds(1);
         }
 
-        unsigned ceiling = margin <= 1 ? 16u : margin <= 2 ? 32u :
-                           margin <= 3 && rising ? 48u : UINT32_MAX;
+        unsigned ceiling = margin <= 1 ? 16u : margin <= 4 ? 32u : UINT32_MAX;
         const char *reason = margin <= 1 ? "within 1 C of limit" :
-                             margin <= 2 ? "within 2 C of limit" : "rapid temperature rise";
+                             margin <= 2 ? "within 2 C of limit" : "warm batch ceiling";
         if (slow && (!preferred || critical || persistent) && smaller(measured_count) < ceiling) {
             ceiling = smaller(measured_count);
             reason = measured_ms > 150 ? "scan over 150 ms" :
-                     margin <= 1 ? "slow scan near thermal limit" :
                      persistent ? "slow scans after duty reduction" : "large batch over scan budget";
         }
         // A 90 ms scan at 75 C is a good candidate for 16 -> 24 -> 32,
@@ -278,9 +280,12 @@ struct Thermal {
             if (burst == 8) trial.reset(now, 30);
             slow_scans = 0;
             next_grow = now + seconds(5);
-        } else if (fresh && !trial.probing && now >= next_grow && measured_count == burst &&
+        } else if (fresh && !trial.probing && burst < ceiling && now >= next_grow && measured_count == burst &&
                    (burst != 8 || margin > 3) &&
                    (efficient || margin > 8 || measured_ms <= budget_ms * 0.85)) {
+            // Increase only one control per scan, retaining any duty cut.
+            if (duty > before_duty) duty = before_duty;
+            next_raise = now + seconds(1);
             burst = larger(burst);
             if (burst > 16) trial.reset(now);
             if (burst > learned_burst) learned_burst = burst;

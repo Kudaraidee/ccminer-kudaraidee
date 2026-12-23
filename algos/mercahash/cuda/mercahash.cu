@@ -259,8 +259,11 @@ struct Batch {
 	}
 
 	// Frozen raw bytes from src/test/mercahash_v2_tests.cpp.
-	bool verify(int thr)
+	bool verify(int thr, unsigned startup_cap)
 	{
+		// Exercise all seven vectors without launching a full cached batch
+		// before the thermal controller has seen its first mining sample.
+		const unsigned n = size < startup_cap ? size : startup_cap;
 		static const char *const vectors[] = {
 			"eb53364febf3cbe079be98c554f125ee3b78cc64d162fb831f4364f0f8b26dd8",
 			"98c21c199742ff142100cc795857156909d73ac8fa81012a2803158dc0927b63",
@@ -270,7 +273,7 @@ struct Batch {
 			"61660fe9341245f077278ebbf6ccd9f590848fc7ccd0d542fb546dc4944f575e",
 			"921ed70fbd12e3cd51f03e34bfed923cc96e874ad22b05379c6ae14c610c8ede"
 		};
-		for (unsigned p = 0; p < size; ++p) {
+		for (unsigned p = 0; p < n; ++p) {
 			unsigned char *h = headers_pinned[stream_idx] + 80 * p;
 			unsigned k = p % 7;
 			for (unsigned j = 0; j < 80; ++j)
@@ -279,12 +282,12 @@ struct Batch {
 		}
 		int si = stream_idx;
 		stream_idx = 1 - stream_idx;
-		cudaError_t err = run(size, thr, si, false);
+		cudaError_t err = run(n, thr, si, false);
 		if (err != cudaSuccess) {
 			gpulog(LOG_ERR, thr, "MercaHash V2 selftest: %s", cudaGetErrorString(err));
 			return false;
 		}
-		for (unsigned p = 0; p < size; ++p) {
+		for (unsigned p = 0; p < n; ++p) {
 			char hex[65];
 			for (unsigned j = 0; j < 32; ++j)
 				sprintf(hex + 2 * j, "%02x", hashes_pinned[si][p * 32 + j]);
@@ -293,7 +296,7 @@ struct Batch {
 				return false;
 			}
 		}
-		gpulog(LOG_INFO, thr, "MercaHash V2 selftest passed (7 vectors, batch %u)", size);
+		gpulog(LOG_INFO, thr, "MercaHash V2 selftest passed (7 vectors, batch %u)", n);
 		return true;
 	}
 };
@@ -328,7 +331,10 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 		int dev;
 		cudaGetDevice(&dev);
 		err = b.allocate(dev, available);
-		if (err == cudaSuccess && !b.verify(thr)) {
+		const uint32_t first_nonce = w->data[19];
+		const unsigned startup_cap = last >= first_nonce && last - first_nonce < 16 ?
+			(last - first_nonce < 8 ? 8u : 16u) : b.size;
+		if (err == cudaSuccess && !b.verify(thr, startup_cap)) {
 			b.free_resources();
 			return -1;
 		}
