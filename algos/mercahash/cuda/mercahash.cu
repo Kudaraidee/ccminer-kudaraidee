@@ -30,20 +30,21 @@ struct Batch {
 	// Device scratch is shared, so finish one batch before launching the next.
 	cudaStream_t streams[2];
 	int stream_idx = 0;
-	cudaGraphExec_t graphs[2] = {};
-	bool capture_attempted[2] = {};
+	// A captured graph fixes both host addresses and the exact nonce count.
+	struct GraphSlot {
+		cudaGraphExec_t exec = nullptr;
+		bool attempted = false;
+	};
+	GraphSlot graphs[2][mh_tune::BATCH_COUNT];
 	cudaEvent_t start = nullptr, stop = nullptr;
 	mh_tune::GpuTuneState tune;
 	char tune_path[512];
 	int major, minor, sm_count;
 	void *cpu_pad = nullptr;
-	bool throttled = false;
+	double verify_seconds = 0;
 
 	unsigned capacity;   // total device buffers allocated
 	unsigned size;       // active batch size (<= capacity, auto-tuned)
-	double last_temp_check = 0;   // steady_clock seconds of last temp read
-	int cached_temp = -1;         // last GPU temperature (°C), -1 = unknown
-
 	cudaError_t allocate(int dev, size_t available)
 	{
 		cudaDeviceProp props;
@@ -112,9 +113,10 @@ struct Batch {
 	{
 		for (int i = 0; i < 2; ++i) {
 			if (streams[i]) cudaStreamSynchronize(streams[i]);
-			if (graphs[i]) cudaGraphExecDestroy(graphs[i]);
-			graphs[i] = nullptr;
-			capture_attempted[i] = false;
+			for (auto &slot : graphs[i]) {
+				if (slot.exec) cudaGraphExecDestroy(slot.exec);
+				slot = GraphSlot{};
+			}
 			if (streams[i]) { cudaStreamDestroy(streams[i]); streams[i] = nullptr; }
 			if (headers_pinned[i]) { cudaFreeHost(headers_pinned[i]); headers_pinned[i] = nullptr; }
 			if (hashes_pinned[i]) { cudaFreeHost(hashes_pinned[i]); hashes_pinned[i] = nullptr; }
@@ -123,9 +125,6 @@ struct Batch {
 		if (stop) { cudaEventDestroy(stop); stop = nullptr; }
 		free(cpu_pad);
 		cpu_pad = nullptr;
-		throttled = false;
-		last_temp_check = 0;
-		cached_temp = -1;
 		cudaFree(pad);      pad = nullptr;
 		cudaFree(states);   states = nullptr;
 		cudaFree(output);   output = nullptr;
@@ -194,7 +193,7 @@ struct Batch {
 		return cudaSuccess;
 	}
 
-	cudaError_t capture(unsigned n, int si)
+	cudaError_t capture(unsigned n, int si, GraphSlot &slot)
 	{
 		cudaStream_t st = streams[si];
 		cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
@@ -203,8 +202,11 @@ struct Batch {
 		cudaGraph_t graph = nullptr;
 		cudaError_t end = cudaStreamEndCapture(st, &graph);
 		if (err == cudaSuccess) err = end;
-		if (err == cudaSuccess)
-			err = cudaGraphInstantiate(&graphs[si], graph, nullptr, nullptr, 0);
+		if (err == cudaSuccess) {
+			cudaGraphExec_t exec = nullptr;
+			err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+			if (err == cudaSuccess) slot.exec = exec;
+		}
 		if (graph) cudaGraphDestroy(graph);
 		return err;
 	}
@@ -213,22 +215,31 @@ struct Batch {
 	{
 		if (!n || n > size) return cudaErrorInvalidValue;
 		cudaStream_t st = streams[si];
-		const bool full = mining && !throttled && n == tune.batch();
-		// Graph memcpy nodes retain both pinned addresses. Never replay a
-		// graph for the other buffer, a partial scan or a tuning probe.
-		const bool replay = full && tune.ready;
-		if (replay && !capture_attempted[si]) {
-			capture_attempted[si] = true;
-			cudaError_t err = capture(n, si);
-			if (err != cudaSuccess) {
-				gpulog(LOG_WARNING, thr, "MercaHash V2 graph %d unavailable: %s", si, cudaGetErrorString(err));
-				cudaGetLastError();
+		const bool full = mining && n == tune.batch();
+		// Cache only known sizes after kernel selection is frozen. Odd tails
+		// and tuning probes run directly without creating unbounded variants.
+		cudaGraphExec_t exec = nullptr;
+		if (mining && tune.ready) {
+			for (unsigned k = 0; k < mh_tune::BATCH_COUNT; ++k) {
+				if (mh_tune::CANDIDATES[k] != n) continue;
+				auto &slot = graphs[si][k];
+				if (!slot.attempted) {
+					slot.attempted = true;
+					cudaError_t status = capture(n, si, slot);
+					if (status != cudaSuccess) {
+						gpulog(LOG_WARNING, thr, "MercaHash graph %d batch %u unavailable: %s",
+						       si, n, cudaGetErrorString(status));
+						cudaGetLastError();
+					}
+				}
+				exec = slot.exec;
+				break;
 			}
 		}
 		const bool measure = full && !tune.ready;
 		cudaError_t err;
 		if (measure && (err = cudaEventRecord(start, st)) != cudaSuccess) return err;
-		err = replay && graphs[si] ? cudaGraphLaunch(graphs[si], st) : enqueue(n, st, si);
+		err = exec ? cudaGraphLaunch(exec, st) : enqueue(n, st, si);
 		if (err != cudaSuccess) return err;
 		if (measure && (err = cudaEventRecord(stop, st)) != cudaSuccess) return err;
 		if ((err = cudaStreamSynchronize(st)) != cudaSuccess) return err;
@@ -291,25 +302,9 @@ Batch batches[MAX_GPUS];
 
 } // namespace
 
-// Temperature readings come from ccminer's globals (set by --max-temp /
-// --resume-temp). Mercahash reads the GPU temperature via nvidia-smi and
-// throttles the batch size downward when the card gets hot.
-extern double opt_max_temp;
-extern double opt_resume_temp;
-
-static int read_gpu_temp(int dev_index)
+extern "C" double mercahash_verify_seconds(int thr)
 {
-    // Query nvidia-smi for the GPU core temperature in °C.
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd),
-        "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits -i %d 2>/dev/null",
-        dev_index);
-    FILE* f = popen(cmd, "r");
-    if (!f) return -1;
-    int temp = -1;
-    if (fscanf(f, "%d", &temp) != 1) temp = -1;
-    pclose(f);
-    return temp;
+	return batches[thr].verify_seconds;
 }
 
 extern "C" void free_mercahash(int thr)
@@ -325,6 +320,7 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 	*done = 0;
 	w->valid_nonces = 0;
 	Batch &b = batches[thr];
+	b.verify_seconds = 0;
 	cudaError_t err = cudaSetDevice(device_map[thr]);
 	if (err == cudaSuccess && !b.size) {
 		size_t available = 0, total = 0;
@@ -341,30 +337,6 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 	}
 	const uint32_t first = w->data[19];
 	if (err == cudaSuccess && first <= last) {
-		// Thermal throttling: check GPU temperature periodically (max once per
-		// 30 seconds) and reduce batch size if the card is too hot.
-		if (opt_max_temp > 0.0) {
-			auto now = std::chrono::steady_clock::now();
-			double elapsed = std::chrono::duration<double>(now.time_since_epoch()).count();
-			if (elapsed - b.last_temp_check > 30.0) {
-				b.last_temp_check = elapsed;
-				b.cached_temp = read_gpu_temp(device_map[thr]);
-			}
-			int temp = b.cached_temp;
-			if (temp >= 0) {
-				const double limit = opt_max_temp;
-				const double resume = opt_resume_temp > 0 && opt_resume_temp < limit ?
-					opt_resume_temp : (limit > 10 ? limit - 10 : limit * 0.9);
-				if (temp >= (int)limit && !b.throttled) {
-					b.throttled = true;
-					if (b.tune.batch_idx > 0)
-						b.size = mh_tune::CANDIDATES[b.tune.batch_idx - 1];
-				} else if (temp <= (int)resume && b.throttled) {
-					b.throttled = false;
-					b.size = b.tune.batch();
-				}
-			}
-		}
 		// ccminer increments the last scanned nonce before the next call.
 		unsigned n = last - first >= b.size ? b.size : last - first + 1;
 		for (unsigned i = 0; i < n; ++i) {
@@ -386,7 +358,10 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 				unsigned char header[80];
 				for (unsigned j = 0; j < 20; ++j) be32enc(header + 4 * j, w->data[j]);
 				uint32_t cpu[8];
+				const auto before = std::chrono::steady_clock::now();
 				mercahash_cpu_hash(reinterpret_cast<unsigned char *>(cpu), header, b.cpu_pad);
+				b.verify_seconds += std::chrono::duration<double>(
+					std::chrono::steady_clock::now() - before).count();
 				if (memcmp(cpu, hash, sizeof(cpu)) || !fulltest(cpu, w->target)) {
 					gpu_increment_reject(thr);
 					gpulog(LOG_WARNING, thr, "MercaHash V2 CPU verification failed at nonce %08x", first + i);

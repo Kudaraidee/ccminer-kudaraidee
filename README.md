@@ -281,6 +281,174 @@ The reference implementation and CUDA kernel live in `algos/nebhash/` under
 Apache-2.0 (`LICENSE.NEB`). Full documentation: [English](algos/nebhash/README.md),
 [ภาษาไทย](algos/nebhash/README.th.md).
 
+MercaHash V2 (Mercatura)
+------------------------
+
+Run a five-minute offline benchmark on GPU 0 with
+`./ccminer -a mercahash -d 0 --benchmark --time-limit=300`.
+
+Adaptive Thermal Control V5 checks each GPU between batches and about every
+200 ms while cooling. The default pause threshold is 78°C. Mining resumes at
+75°C or below. Temperature readings take priority over trend estimates.
+The default maximums before trend and recovery adjustments are
+
+| Temperature | Maximum duty | Maximum hashes per batch |
+|---|---:|---:|
+| Below 70°C | 100% | Tuned size |
+| 70–71°C | 95% | Tuned size |
+| 72–73°C | 90% | Tuned size |
+| 74°C | 80% | Tuned size |
+| 75°C | 65% | Tuned size |
+| 76°C | 50% | 32 |
+| 77°C | 30% | 16 |
+| 78°C or higher | Paused | 0 |
+
+A rise of at least 2°C between one-second peak samples reduces the duty
+ceiling by ten percentage points for two seconds within 8°C of the limit.
+At 77°C with duty already at or below 30%, the controller learns a lower
+ceiling in five-point steps at most once every five seconds, down to 15%.
+It raises that ceiling by five points at a time after five seconds at or
+below 75°C without a rapid rise. Each GPU tracks its own ceiling in memory.
+
+V5 measures scan wall time minus CPU verification. It skips the first
+timing (setup and self-test) and scans that fill the share buffer early.
+At the default limit, target scan times are 150 ms at 70–73°C, 110 ms at
+74°C, 85 ms at 75°C, 60 ms at 76°C and 40 ms at 77°C. Long scans reduce
+the next batch by one supported size, down to eight hashes. A rising
+temperature at 75°C also caps the batch at 48. The controller cannot
+interrupt an in-flight scan.
+
+After a thermal pause, duty starts at up to 40% with at most 16 hashes.
+A trip on a small batch or repeated overheating within 30 seconds can
+reduce this to eight. Each GPU remembers its own duty and batch limits.
+After a reduction, V5 normally waits for five seconds of headroom at 75°C or below
+without a rapid rise before probing the next size. It requires a completed
+batch at the current cap with at least 15% timing headroom when in the
+temperature-controlled range. A gap in readings over two seconds restarts
+the wait. Smaller tuned sizes and nonce ranges always take priority.
+
+At the eight-hash floor, the normal scan budget can prevent recovery.
+V5 can try 16 hashes after ten seconds with at least 2°C of headroom,
+no rapid rise or sampling gaps and at least four eight-hash measurements.
+It compares three 16-hash scans to the moving average at eight. It keeps
+16 only for a gain of at least 5% in hashes per scan second. A scan over
+100 ms ends the trial or its accepted setting. A failed comparison delays
+the next trial for 30 seconds. At 76°C a stable card can recover from 15%
+to 20% duty separately. The extra allowance ends at 77°C. At 78°C the
+pause takes precedence over probing. These thresholds follow the configured
+temperature limit. A hot GPU may still need to stay at 8 hashes and 15%.
+
+After one minute each worker reports trailing 1, 5 and 10 minute H/s
+about every 15 seconds unless quiet. Each window counts hashes completed
+during that interval, including cooling and idle time in the divisor.
+An incomplete window shows `--`. History resets on a pool or algorithm
+switch. The timed summary also prints these rates.
+
+The GPU log includes batch size, duty and scan time. With `--time-limit`,
+look for `MercaHash V5 summary` at timeout in pool or benchmark mode.
+It reports completed hashes per elapsed second including cooling, thermal
+pause count and duration (including an unfinished pause), and time-weighted
+mean and peak sampled temperatures. The mean excludes unavailable readings
+and gaps over two seconds. V5 does not automatically change power limits.
+
+The driver controls the fan by default.
+A missing temperature reading pauses that worker. Set `--max-temp` and
+`--resume-temp` to override the thresholds, or `--max-temp=0` to disable
+the miner's thermal control. Temperatures can overshoot between readings.
+
+### Optional automatic fan control (Linux)
+
+Add `--mercahash-fan` to use NVML for the selected GPUs during MercaHash.
+For example, run `./ccminer -a mercahash -d 0 --mercahash-fan --benchmark --time-limit=300`.
+The thermal pause and resume thresholds remain independent of the fan curve.
+
+| GPU temperature | Fan speed target |
+|---|---|
+| Below 50°C | Driver control |
+| 50–55°C | 50% |
+| 65°C | 70% |
+| 70°C | 80% |
+| 73°C | 86% |
+| 74°C or higher | 100% |
+
+Both the helper and built-in controller add two percentage points per degree
+from 55°C to 73°C and request full speed at 74°C. Restart any running helper
+after updating the script. Fan thresholds stay fixed when changing the thermal limit. The watchdog checks every 250 ms, raises the target immediately and
+reduces it by at most five points every five seconds while in manual mode.
+The target is a percentage of maximum speed, not a measured RPM.
+
+This requires NVML fan policy, count, set and reset APIs. If NVML denies
+permission before any fan has been changed, a single-GPU, single-fan system
+can fall back to `nvidia-settings` in the current X session. GPU UUIDs must
+match and fan control must be automatic. The fallback uses the current user's
+permissions and verifies the requested target by reading it back. Read access
+alone does not guarantee write access. If a fan is already in manual mode, the miner leaves the board
+alone. Avoid running another fan controller at the same time. Check the log
+for driver errors and confirm actual fan operation before unattended use.
+The miner requests driver control on sensor loss, algorithm change, three
+seconds without a worker heartbeat, normal shutdown, Ctrl+C or SIGTERM.
+A crash, SIGKILL or driver failure can prevent restoration. Check the fan
+settings after an abnormal exit.
+
+### MercaHash Fan Helper (Ubuntu x86-64)
+
+Run the miner as your ordinary user. For a single-terminal setup, add
+`--mercahash-fan-helper` to the MercaHash command. For example:
+
+```sh
+./build-linux/ccminer -a mercahash -d 0 --mercahash-fan-helper --benchmark --time-limit=60
+```
+
+On Linux with NVML, this explicit command-line option reuses an existing
+watchdog or starts one per distinct selected GPU before mining. CUDA supplies
+the UUID. Only the embedded watchdog requests sudo, which may prompt for your
+password. It requires system Python 3 and sudo. No separate script is needed
+at runtime. The miner never reads the password. A watchdog started this way
+accepts heartbeats only from its launching miner and exits when that miner
+closes its lifetime pipe. Background mode and config-only settings connect
+to existing helpers without launching sudo. If startup fails the miner warns
+and retains the configured thermal protection.
+
+For a separate persistent watchdog, start it first in another terminal:
+
+```sh
+./build-linux/ccminer --mercahash-fan-start
+```
+
+A single visible CUDA GPU is detected automatically. With several GPUs,
+choose a CUDA index (`--mercahash-fan-start 1` matches `-d 1` under the
+same CUDA visibility settings) or pass a full GPU UUID. The standalone
+`sudo /usr/bin/python3 -I -S ./mercahash-fan-helper.py GPU-<UUID>` command
+also works. Use only trusted builds. Never grant passwordless Python access
+or run the network miner as root.
+
+The helper uses the system NVML library and Python standard library.
+It accepts only a fixed heartbeat over a local Linux socket from the user
+who invoked sudo. The miner verifies that the peer is root. Run one helper
+per GPU UUID. The helper flag takes precedence over direct fan control.
+If no helper is available the miner retries with normal thermal protection.
+Check the helper terminal for reported speeds and errors. A connection
+message alone does not confirm fan operation.
+
+On disconnect, missed heartbeats for three seconds, sensor failure or normal
+shutdown, the helper requests and verifies automatic control for the fans it
+changed. Stop the miner first, check for `Fan restored to AUTO (verified)`
+if it took control, then press Ctrl+C if using a separate helper terminal. A standalone
+watchdog also exits after two minutes without a client. Killing the helper with SIGKILL or a
+driver failure may prevent restoration. NVML reports percentages, not physical
+RPM. Check the hardware before leaving it unattended.
+
+Run `python3 -I -S tests/test_mercahash_helper.py` without sudo for host tests.
+
+### Hashrate reporting
+
+GPU and accepted-share lines use completed hashes divided by elapsed time
+over the last `--statsavg` windows (default 30, about one second each).
+The GPU line also shows the session average, total hashes, elapsed time and
+cumulative CPU verification time. The session begins at the first eligible
+job and resets on a pool or algorithm change. Cooling, tuning and verification
+count toward elapsed time. The final timed benchmark uses the session average.
+
 Monitoring and control
 ----------------------
 

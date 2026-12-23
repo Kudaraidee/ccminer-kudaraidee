@@ -9,10 +9,14 @@
 #include <memory.h>
 #include <map>
 
+#include "algos/mercahash/mercahash_runtime.h"
 #include "miner.h"
 #include "algos.h"
 
-static std::map<uint64_t, stats_data> tlastscans;
+struct SpeedSample : stats_data {
+	double seconds; // positive only for timed MercaHash windows
+};
+static std::map<uint64_t, SpeedSample> tlastscans;
 static uint64_t uid = 0;
 
 #define STATS_AVG_SAMPLES 30
@@ -24,12 +28,12 @@ extern int opt_statsavg;
 /**
  * Store speed per thread
  */
-void stats_remember_speed(int thr_id, uint32_t hashcount, double hashrate, uint8_t found, uint32_t height)
+static void remember(int thr_id, uint32_t hashcount, double hashrate, uint8_t found, uint32_t height, double seconds)
 {
 	const uint64_t key = uid++;
-	stats_data data;
+	SpeedSample data;
 	// to enough hashes to give right stats
-	if (hashcount < 1000 || hashrate < 0.01)
+	if (!seconds && (hashcount < 1000 || hashrate < 0.01))
 		return;
 
 	// first hash rates are often erroneous
@@ -45,17 +49,28 @@ void stats_remember_speed(int thr_id, uint32_t hashcount, double hashrate, uint8
 	data.npool = (uint8_t) cur_pooln;
 	data.pool_type = pools[cur_pooln].type;
 	data.hashcount = hashcount;
+	data.seconds = seconds;
 	data.hashfound = found;
 	data.hashrate = hashrate;
 	data.difficulty = net_diff ? net_diff : stratum_diff;
 	// Nebhash can legitimately more than double its rate after sparse tuning.
-	if (opt_algo != ALGO_NEBHASH && opt_n_threads == 1 && global_hashrate && uid > 10) {
+	if (!seconds && opt_algo != ALGO_NEBHASH && opt_n_threads == 1 && global_hashrate && uid > 10) {
 		// prevent stats on too high vardiff (erroneous rates)
 		double ratio = (hashrate / (1.0 * global_hashrate));
 		if (ratio < 0.4 || ratio > 1.6)
 			data.ignored = 1;
 	}
 	tlastscans[key] = data;
+}
+
+void stats_remember_speed(int thr_id, uint32_t hashcount, double hashrate, uint8_t found, uint32_t height)
+{
+	remember(thr_id, hashcount, hashrate, found, height, 0);
+}
+
+void stats_mercahash_window(int thr, uint32_t hashes, double seconds, uint8_t found, uint32_t height)
+{
+	if (seconds > 0) remember(thr, hashes, hashes / seconds, found, height, seconds);
 }
 
 /**
@@ -65,13 +80,19 @@ void stats_remember_speed(int thr_id, uint32_t hashcount, double hashrate, uint8
 double stats_get_speed(int thr_id, double def_speed)
 {
 	double speed = 0.0;
+	double seconds = 0.0;
+	const bool merca = opt_algo == ALGO_MERCAHASH;
 	int records = 0;
 
-	std::map<uint64_t, stats_data>::reverse_iterator i = tlastscans.rbegin();
+	std::map<uint64_t, SpeedSample>::reverse_iterator i = tlastscans.rbegin();
 	while (i != tlastscans.rend() && records < opt_statsavg) {
 		if (!i->second.ignored)
 		if (thr_id == -1 || i->second.thr_id == thr_id) {
-			if (i->second.hashcount > 1000) {
+			if (merca && i->second.seconds > 0) {
+				speed += i->second.hashcount;
+				seconds += i->second.seconds;
+				records++;
+			} else if (!merca && !i->second.seconds && i->second.hashcount > 1000) {
 				speed += i->second.hashrate;
 				records++;
 				// applog(LOG_BLUE, "%d %x %.1f", thr_id, i->second.thr_id, i->second.hashrate);
@@ -81,7 +102,7 @@ double stats_get_speed(int thr_id, double def_speed)
 	}
 
 	if (records)
-		speed /= (double)(records);
+		speed /= merca ? seconds : (double)records;
 	else
 		speed = def_speed;
 
@@ -115,7 +136,7 @@ int stats_get_history(int thr_id, struct stats_data *data, int max_records)
 {
 	int records = 0;
 
-	std::map<uint64_t, stats_data>::reverse_iterator i = tlastscans.rbegin();
+	std::map<uint64_t, SpeedSample>::reverse_iterator i = tlastscans.rbegin();
 	while (i != tlastscans.rend() && records < max_records) {
 		if (!i->second.ignored)
 			if (thr_id == -1 || i->second.thr_id == thr_id) {
@@ -135,7 +156,7 @@ void stats_purge_old(void)
 	int deleted = 0;
 	uint32_t now = (uint32_t) time(NULL);
 	uint32_t sz = (uint32_t) tlastscans.size();
-	std::map<uint64_t, stats_data>::iterator i = tlastscans.begin();
+	std::map<uint64_t, SpeedSample>::iterator i = tlastscans.begin();
 	while (i != tlastscans.end()) {
 		if (i->second.ignored || (now - i->second.tm_stat) > STATS_PURGE_TIMEOUT) {
 			deleted++;
@@ -162,5 +183,5 @@ void stats_purge_all(void)
 void stats_getmeminfo(uint64_t *mem, uint32_t *records)
 {
 	(*records) = (uint32_t) tlastscans.size();
-	(*mem) = (*records) * sizeof(stats_data);
+	(*mem) = (*records) * sizeof(SpeedSample);
 }

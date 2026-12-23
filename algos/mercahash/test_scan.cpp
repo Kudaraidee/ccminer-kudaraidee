@@ -67,6 +67,18 @@ int main() {
         assert(scanhash_mercahash(0,&w,UINT32_MAX,&done)==MAX_NONCES);
         assert(done==MAX_NONCES && w.nonces[0]==1000*i);
     }
+    // Switch thermal sizes on both pinned buffers, then revisit each graph
+    // with different headers. A stale graph triggers the CPU mismatch hook.
+    const unsigned limits[] = {8, 16, 32, 64, 96, 13, 8, 16, 32, 64, 96};
+    for (unsigned limit : limits) {
+        for (unsigned stream = 0; stream < 2; ++stream) {
+            ++w.data[0];
+            const uint32_t first = w.data[0] * 1000;
+            w.data[19] = first;
+            assert(scanhash_mercahash(0,&w,first + limit - 1,&done) == MAX_NONCES);
+            assert(done == MAX_NONCES && w.nonces[0] == first);
+        }
+    }
     w.data[0]=0;
     free_mercahash(0);
     free_mercahash(0);

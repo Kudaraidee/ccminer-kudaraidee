@@ -12,6 +12,9 @@
 #ifdef __linux__
 #include <atomic>
 #include <semaphore.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <mutex>
 #include <map>
 #include <condition_variable>
@@ -24,6 +27,7 @@
 #endif
 #include <ccminer-config.h>
 #include "algos/emberpow/emberpow_thermal.h"
+#include "algos/mercahash/mercahash_runtime.h"
 #include "algos/emberpow/emberpow_core.h"
 
 #include <stdio.h>
@@ -248,6 +252,9 @@ static pthread_mutex_t submit_id_lock;
 uint8_t conditional_state[MAX_GPUS] = { 0 };
 double opt_max_temp = 0.0;
 static bool max_temp_configured = false;
+static bool opt_mercahash_fan = false;
+static bool opt_mercahash_helper = false;
+static bool mercahash_helper_cli = false;
 double opt_max_diff = -1.;
 double opt_max_rate = -1.;
 double opt_resume_temp = 0.;
@@ -506,9 +513,12 @@ Options:\n\
       --api-control-min-interval=N  Seconds between accepted state changes (default: 15)\n\
       --api-control-park-timeout=N  Milliseconds to wait for threads to idle (default: 30000)\n\
       --neb-dataset=PATH nebhash dataset file (default: neb-datasets.bin)\n\
-      --max-temp=N      Pause at GPU temperature N (EmberPow default 80 C, 0 disables)\n\
+      --mercahash-fan-start [INDEX|GPU-UUID]  Start Linux fan watchdog (auto for one GPU)\n\
+      --mercahash-fan-helper  Auto-start or reuse Linux MercaHash fan watchdog (sudo)\n\
+      --mercahash-fan   Automatic fan control for MercaHash (Linux NVML)\n\
+      --max-temp=N      Pause at GPU temperature N (MercaHash 78 C, EmberPow 80 C, 0 disables)\n\
                         EmberPow reduces load starting 5 C below this limit\n\
-      --resume-temp=N   Resume after cooling (EmberPow default 10 C below limit)\n\
+      --resume-temp=N   Resume after cooling (MercaHash 3 C, EmberPow 10 C below limit)\n\
       --max-rate=N[KMG] Only mine if net hashrate is less than specified value\n\
       --max-diff=N      Only mine if net difficulty is less than specified value\n\
                         Can be tuned with --resume-diff=N to set a resume value\n\
@@ -593,6 +603,8 @@ struct option options[] = {
 	{ "scratchpad", 1, NULL, 'k' },    // bbr
 	{ "bfactor", 1, NULL, 1055 },      // xmr
 	{ "neb-dataset", 1, NULL, 1103 },
+	{ "mercahash-fan-helper", 0, NULL, 1291 },
+	{ "mercahash-fan", 0, NULL, 1219 },
 	{ "max-temp", 1, NULL, 1060 },
 	{ "max-diff", 1, NULL, 1061 },
 	{ "max-rate", 1, NULL, 1062 },
@@ -821,11 +833,270 @@ bool ccminer_dual_summary(double *primary_hs, double *secondary_hs, uint32_t *ac
 
 #endif
 
+#if defined(__linux__) && defined(USE_WRAPNVML)
+#include "algos/mercahash/mercahash_fan.h"
+#include "algos/mercahash/fan_client.h"
+
+namespace mh_fan {
+static Driver api;
+static std::atomic<long long> active_until[MAX_GPUS]{};
+static std::atomic<bool> stopping{false};
+static pthread_t worker;
+static bool running = false;
+static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
+
+static long long millis()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		mh_runtime::Clock::now().time_since_epoch()).count();
+}
+
+// An independent watchdog returns idle GPUs to driver control even when
+// a miner thread is waiting for a pool, parked by the API or stuck in CUDA.
+static void reap_helpers();
+static void *watch(void *)
+{
+	Fans cards[MAX_GPUS];
+	Client clients[MAX_GPUS];
+	long long last_pulse[MAX_GPUS] = {};
+	while (!stopping.load()) {
+		reap_helpers();
+		const auto now = millis();
+		for (int dev = 0; dev < MAX_GPUS && dev < hnvml->cuda_gpucount; ++dev) {
+			auto &card = cards[dev];
+			const auto deadline = active_until[dev].load();
+			const bool active = !abort_flag && opt_algo == ALGO_MERCAHASH &&
+				deadline > now && !card.disabled;
+			if (opt_mercahash_helper && !active)
+				clients[dev].disconnect();
+			if (!active && !card.owned) continue;
+			const int index = hnvml->cuda_nvml_device_id[dev];
+			if (index < 0 || index >= hnvml->nvml_gpucount) {
+				card.disabled = true;
+				applog(LOG_WARNING, "GPU #%d: MercaHash fan unavailable (NVML mapping)", dev);
+				continue;
+			}
+			card.device = hnvml->devs[index];
+			if (opt_mercahash_helper) {
+				auto &client = clients[dev];
+				// Never extend a lease on behalf of a stalled mining thread.
+				if (deadline == last_pulse[dev] || now < client.retry) continue;
+				last_pulse[dev] = deadline;
+				const bool connecting = client.fd < 0;
+				if (connecting) {
+					char uuid[NVML_DEVICE_UUID_BUFFER_SIZE] = {};
+					if (hnvml->nvmlDeviceGetUUID(card.device, uuid, sizeof(uuid)) == NVML_SUCCESS)
+						client.connect_to(uuid);
+				}
+				if (!client.pulse()) {
+					if (!client.warned)
+						applog(LOG_WARNING, "GPU #%d: MercaHash fan helper unavailable, retrying (thermal protection unchanged)", dev);
+					client.warned = true;
+					client.retry = now + 2000;
+				} else if (connecting) {
+					client.warned = false;
+					applog(LOG_INFO, "GPU #%d: MercaHash fan helper connected", dev);
+				}
+				continue;
+			}
+			unsigned temp = 0;
+			if (active && hnvml->nvmlDeviceGetTemperature &&
+			    hnvml->nvmlDeviceGetTemperature(card.device, 0, &temp) != NVML_SUCCESS)
+				temp = 0;
+			const unsigned previous = card.target;
+			if (active && previous && (!temp || temp >= 150))
+				applog(LOG_WARNING, "GPU #%d: no temperature reading, releasing fan control", dev);
+			auto rc = card.update(api, temp, now);
+			if (rc == NVML_ERROR_NO_PERMISSION && !card.owned && !card.x.selected &&
+			    active && card.x.select(hnvml, card.device, card.count)) {
+				applog(LOG_INFO, "GPU #%d: NVML fan permission denied, trying nvidia-settings", dev);
+				rc = card.update(api, temp, now);
+			}
+			if (rc != NVML_SUCCESS) {
+				if (!card.disabled && card.x.selected)
+					applog(LOG_WARNING, "GPU #%d: MercaHash fan disabled (nvidia-settings: %s)", dev, card.x.failure);
+				else if (!card.disabled)
+					applog(LOG_WARNING, "GPU #%d: MercaHash fan disabled (NVML %d: %s)", dev, (int)rc,
+						rc == NVML_ERROR_NO_PERMISSION ? "permission denied" :
+						rc == NVML_ERROR_IN_USE ? "manual control or unreadable policy" : "driver or fan unavailable");
+				card.disabled = true;
+				const bool restoring = card.owned != 0;
+				const auto reset = card.release(api);
+				if (reset != NVML_SUCCESS && active)
+					applog(LOG_ERR, "GPU #%d: fan reset failed, retrying (%s)", dev,
+						card.x.selected ? card.x.failure : "NVML");
+				if (restoring && reset == NVML_SUCCESS)
+					applog(LOG_INFO, "GPU #%d: fan returned to driver control", dev);
+			} else if (previous != card.target && !opt_quiet) {
+				if (card.target)
+					applog(LOG_INFO, "GPU #%d: MercaHash %u C, fan target %u%%", dev, temp, card.target);
+				else
+					applog(LOG_INFO, "GPU #%d: fan returned to driver control", dev);
+			}
+		}
+		usleep(250000);
+	}
+	for (int dev = 0; dev < MAX_GPUS; ++dev) {
+		clients[dev].disconnect();
+		if (!cards[dev].owned) continue;
+		if (cards[dev].release(api) != NVML_SUCCESS) {
+			usleep(50000);
+			if (cards[dev].release(api) != NVML_SUCCESS)
+				applog(LOG_ERR, "GPU #%d: fan reset failed, check driver fan settings", dev);
+		}
+	}
+	return NULL;
+}
+
+static const char script[] =
+#include <mercahash_helper.inc>
+;
+
+// Only an explicit command-line option can launch sudo. A configured
+// client or a later pool/algorithm switch can only use an existing helper.
+struct ManagedHelper {
+	pid_t pid = -1;
+	int lease = -1;
+
+	void close_lease()
+	{
+		if (lease >= 0) close(lease);
+		lease = -1;
+	}
+
+	bool exited()
+	{
+		if (pid <= 0) return true;
+		const pid_t done = waitpid(pid, nullptr, WNOHANG);
+		if (done == pid || (done < 0 && errno == ECHILD)) {
+			pid = -1;
+			close_lease();
+			return true;
+		}
+		return false;
+	}
+
+	bool launch(char *uuid)
+	{
+		int pipefd[2];
+		if (pipe2(pipefd, O_CLOEXEC)) return false;
+		char parent[32];
+		snprintf(parent, sizeof(parent), "%ld", (long)getpid());
+		const char *args[] = {"sudo", "--", "/usr/bin/python3", "-I", "-S", "-c",
+		                      script, uuid, parent, nullptr};
+		posix_spawn_file_actions_t actions;
+		int err = posix_spawn_file_actions_init(&actions);
+		if (!err) {
+			err = posix_spawn_file_actions_adddup2(&actions, pipefd[0], STDIN_FILENO);
+			if (!err) err = posix_spawn(&pid, "/usr/bin/sudo", &actions, nullptr,
+			                            const_cast<char **>(args), environ);
+			posix_spawn_file_actions_destroy(&actions);
+		}
+		close(pipefd[0]);
+		if (err) {
+			close(pipefd[1]);
+			pid = -1;
+			return false;
+		}
+		lease = pipefd[1];
+		return true;
+	}
+};
+static ManagedHelper helpers[MAX_GPUS];
+
+// Called only by the watchdog, after launch and before stop joins it.
+static void reap_helpers()
+{
+	for (auto &helper : helpers)
+		if (helper.pid > 0 && helper.exited())
+			applog(LOG_WARNING, "MercaHash fan helper exited, checking for an existing helper");
+}
+
+static bool available(const char *uuid)
+{
+	Client probe;
+	if (!probe.connect_to(uuid)) return false;
+	probe.disconnect();
+	return true;
+}
+
+static void launch_helpers(int count)
+{
+	if (!mercahash_helper_cli || opt_algo != ALGO_MERCAHASH || opt_background || geteuid() == 0)
+		return;
+	bool seen[MAX_GPUS] = {};
+	for (int i = 0; i < count && i < MAX_GPUS; ++i) {
+		const int dev = device_map[i];
+		if (dev < 0 || dev >= MAX_GPUS || seen[dev]) continue;
+		seen[dev] = true;
+		cudaDeviceProp props{};
+		char uuid[41];
+		if (cudaGetDeviceProperties(&props, dev) != cudaSuccess || !format_uuid(props.uuid.bytes, uuid)) {
+			applog(LOG_WARNING, "GPU #%d: cannot detect fan helper UUID", dev);
+			continue;
+		}
+		if (available(uuid)) {
+			applog(LOG_INFO, "GPU #%d: reusing MercaHash fan helper", dev);
+			continue;
+		}
+		ManagedHelper helper;
+		applog(LOG_INFO, "GPU #%d: starting MercaHash fan helper for %s via sudo", dev, props.name);
+		bool ready = false;
+		if (helper.launch(uuid)) {
+			const auto deadline = millis() + 60000;
+			while (!abort_flag && millis() < deadline && !helper.exited()) {
+				if (available(uuid)) { ready = true; break; }
+				usleep(100000);
+			}
+		}
+		pthread_mutex_lock(&lifecycle);
+		if (!ready || abort_flag) helper.close_lease();
+		helpers[dev] = helper;
+		pthread_mutex_unlock(&lifecycle);
+		if (!ready || abort_flag) {
+			applog(LOG_WARNING, "GPU #%d: fan helper startup failed. Thermal protection unchanged", dev);
+			break;
+		}
+	}
+}
+
+static void stop()
+{
+	pthread_mutex_lock(&lifecycle);
+	if (running) {
+		stopping.store(true);
+		pthread_join(worker, NULL);
+		running = false;
+	}
+	for (auto &helper : helpers) helper.close_lease();
+	const auto end = millis() + 2000;
+	for (auto &helper : helpers)
+		while (!helper.exited() && millis() < end) usleep(25000);
+	pthread_mutex_unlock(&lifecycle);
+}
+
+static void start()
+{
+	pthread_mutex_lock(&lifecycle);
+	if (!hnvml || (opt_mercahash_helper ? !hnvml->nvmlDeviceGetUUID : !api.load(hnvml->nvml_dll)))
+		applog(LOG_WARNING, "MercaHash fan control unavailable, NVML fan APIs required");
+	else if (atexit(stop) || pthread_create(&worker, NULL, watch, NULL))
+		applog(LOG_WARNING, "MercaHash fan watchdog could not start");
+	else
+		running = true;
+	pthread_mutex_unlock(&lifecycle);
+}
+} // namespace mh_fan
+#endif
+
 /**
  * Exit app
  */
 void proper_exit(int reason)
 {
+#if defined(__linux__) && defined(USE_WRAPNVML)
+	if (opt_mercahash_fan) mh_fan::stop();
+#endif
 	restart_threads();
 	if (abort_flag) /* already called */
 		return;
@@ -2721,6 +2992,104 @@ extern "C" int emberpow_duty(int thr_id)
 	return effective_duty;
 }
 
+// Keep the batch allocation and tuned CUDA graphs alive while cooling.
+static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::Meter &meter)
+{
+	using namespace std::chrono;
+#if defined(__linux__) && defined(USE_WRAPNVML)
+	const int dev = device_map[thr];
+	if (opt_mercahash_fan && dev >= 0 && dev < MAX_GPUS)
+		mh_fan::active_until[dev].store(mh_fan::millis() + 3000);
+#endif
+	const double limit = max_temp_configured ? opt_max_temp : 78.0;
+	if (limit <= 0) {
+		control = mh_runtime::Thermal{};
+		return true;
+	}
+	// Sample immediately after work, before the idle delay can hide a peak.
+	// Check again before launching if the delay was appreciable.
+	for (;;) {
+		const auto now = mh_runtime::Clock::now();
+		double temp = 0;
+#ifdef USE_WRAPNVML
+		temp = gpu_temp(&thr_info[thr].gpu);
+#endif
+		if (!control.initialized && !control.missing && !control.cooling)
+			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V5, limit %.1f C", limit);
+		const int previous = control.duty;
+		const unsigned previous_cap = control.batch_cap();
+		const bool missing = control.missing;
+		control.update(temp, limit, opt_resume_temp, now);
+		meter.observe(temp, control.cooling, now);
+		if (control.missing && !missing)
+			gpulog(LOG_WARNING, thr, "MercaHash: temperature unavailable, paused (--max-temp=0 disables protection)");
+		else if (!control.missing && (missing || (previous == 0) != (control.duty == 0) ||
+		         ((previous != control.duty || previous_cap != control.batch_cap()) && now >= control.next_log))) {
+			if (!control.duty)
+				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty 0%% (cooling)", temp);
+			else if (control.batch_cap() == UINT32_MAX)
+				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty %d%%, tuned batch", temp, control.duty);
+			else
+				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty %d%%, batch cap %u",
+				       temp, control.duty, control.batch_cap());
+			control.next_log = now + seconds(2);
+		}
+		if (!control.duty) return false;
+		const auto wait = duration_cast<microseconds>(control.next_scan() - mh_runtime::Clock::now()).count();
+		if (wait <= 0) return true;
+		usleep((unsigned)(wait > 200000 ? 200000 : wait));
+		if (wait < 50000) return true;
+	}
+}
+
+// Completed work snapshots for a timed benchmark, guarded by stats_lock.
+static mh_runtime::Meter mh_sessions[MAX_GPUS];
+static mh_runtime::Rolling mh_history[MAX_GPUS];
+
+static void mercahash_stats(int thr, mh_runtime::Meter &meter, uint32_t height,
+                            mh_runtime::Clock::time_point now)
+{
+	const double seconds = std::chrono::duration<double>(now - meter.window).count();
+	pthread_mutex_lock(&stats_lock);
+	if (seconds >= 1.0) {
+		stats_mercahash_window(thr, meter.hashes, seconds, (uint8_t)min(meter.found, 255u), height);
+		meter.window = now;
+		meter.hashes = meter.found = 0;
+	}
+	mh_sessions[thr] = meter;
+	auto &history = mh_history[thr];
+	history.record(now, meter.total);
+	char report[160] = {};
+	if (!opt_quiet && meter.elapsed(now) >= 60 && now >= history.next_report) {
+		history.format(report, sizeof(report), now, meter.elapsed(now));
+		history.next_report = now + std::chrono::seconds(15);
+	}
+	thr_hashrates[thr] = stats_get_speed(thr, meter.average(now));
+	pthread_mutex_unlock(&stats_lock);
+	if (*report) gpulog(LOG_INFO, thr, "%s", report);
+}
+
+static void mercahash_summary()
+{
+	for (int i = 0; i < opt_n_threads; ++i) {
+		pthread_mutex_lock(&stats_lock);
+		const auto session = mh_sessions[i];
+		const auto now = mh_runtime::Clock::now();
+		char report[160];
+		mh_history[i].format(report, sizeof(report), now, session.elapsed(now));
+		pthread_mutex_unlock(&stats_lock);
+		if (!session.active) continue;
+		char temperatures[96] = "temperature unavailable";
+		if (session.valid_seconds > 0)
+			snprintf(temperatures, sizeof(temperatures), "avg %.1f C, peak %.0f C",
+			         session.degree_seconds / session.valid_seconds, session.peak_temp);
+		gpulog(LOG_NOTICE, i, "MercaHash V5 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
+		       session.average(now), session.total, session.elapsed(now), session.pauses,
+		       session.cooling_seconds(now), temperatures);
+		gpulog(LOG_NOTICE, i, "%s", report);
+	}
+}
+
 static bool wanna_mine(int thr_id)
 {
 	bool state = true;
@@ -2731,7 +3100,7 @@ static bool wanna_mine(int thr_id)
 	if (api_ctl_wants_pause())
 		return false;
 
-	if (opt_algo != ALGO_EMBERPOW && opt_max_temp > 0.0) {
+	if (opt_algo != ALGO_EMBERPOW && opt_algo != ALGO_MERCAHASH && opt_max_temp > 0.0) {
 #ifdef USE_WRAPNVML
 		struct cgpu_info * cgpu = &thr_info[thr_id].gpu;
 		float temp = gpu_temp(cgpu);
@@ -2799,6 +3168,11 @@ static void *miner_thread(void *userdata)
 	struct cgpu_info * cgpu = &thr_info[thr_id].gpu;
 	struct work work;
 	uint64_t loopcnt = 0;
+	mh_runtime::Meter mh_meter;
+	mh_runtime::Thermal mh_thermal;
+	mh_runtime::Clock::time_point mh_scan_start;
+	bool mh_pending = false;
+	int mh_pool = -1;
 	double neb_seconds = 0;
 	uint32_t neb_hashes = 0, neb_found = 0;
 	uint32_t max_nonce;
@@ -2869,6 +3243,20 @@ static void *miner_thread(void *userdata)
 		uint64_t max64, minmax = 0x100000;
 		int nodata_check_oft = 0;
 		bool regen = false;
+
+		if (mh_pool != pool_switch_count || algo_gen_seen != algo_switch_gen ||
+		    (mh_meter.active && opt_algo != ALGO_MERCAHASH)) {
+			if (mh_meter.active) {
+				mh_meter = mh_runtime::Meter{};
+				mh_thermal = mh_runtime::Thermal{};
+				pthread_mutex_lock(&stats_lock);
+				mh_sessions[thr_id] = mh_meter;
+				mh_history[thr_id] = mh_runtime::Rolling{};
+				pthread_mutex_unlock(&stats_lock);
+			}
+			mh_pending = false;
+			mh_pool = pool_switch_count;
+		}
 
 		// &work.data[19]
 		int wcmplen = (opt_algo == ALGO_DECRED) ? 140 : 76;
@@ -3074,8 +3462,8 @@ static void *miner_thread(void *userdata)
 			const uint32_t pos = nonceptr[0];
 			memcpy(&work, &g_work, sizeof(struct work));
 			nonceptr[0] = pos;
-		} else
-			nonceptr[0]++; //??
+		} else if (!mh_pending)
+			nonceptr[0]++; // a cooling iteration has not scanned this nonce yet
 
 		if (opt_algo == ALGO_DECRED) {
 			// suprnova job_id check without data/target/height change...
@@ -3317,12 +3705,22 @@ static void *miner_thread(void *userdata)
 				}
 				app_exit_code = EXIT_CODE_TIME_LIMIT;
 				abort_flag = true;
+				if (opt_algo == ALGO_MERCAHASH) mercahash_summary();
 				if (opt_benchmark) {
 					char rate[32];
-					format_hashrate((double)global_hashrate, rate);
+					double result = global_hashrate;
+					if (opt_algo == ALGO_MERCAHASH) {
+						pthread_mutex_lock(&stats_lock);
+						const auto now = mh_runtime::Clock::now();
+						result = 0;
+						for (int i = 0; i < opt_n_threads; ++i)
+							result += mh_sessions[i].average(now);
+						pthread_mutex_unlock(&stats_lock);
+					}
+					format_hashrate(result, rate);
 					applog(LOG_NOTICE, "Benchmark: %s", rate);
 					usleep(200*1000);
-					fprintf(stderr, "%llu\n", (long long unsigned int) global_hashrate);
+					fprintf(stderr, "%llu\n", (long long unsigned int) llround(result));
 				} else {
 					applog(LOG_NOTICE, "Mining timeout of %ds reached, exiting...", opt_time_limit);
 				}
@@ -3362,6 +3760,24 @@ static void *miner_thread(void *userdata)
 				workio_abort();
 				break;
 			}
+		}
+
+		if (opt_algo == ALGO_MERCAHASH) {
+			mh_meter.begin(mh_runtime::Clock::now());
+			if (!mercahash_ready(thr_id, mh_thermal, mh_meter)) {
+				mh_pending = true;
+				if (!firstwork_time) firstwork_time = time(NULL);
+				if (!session_start_time) session_start_time = time(NULL);
+				usleep(mh_thermal.missing ? 1000000 : 200000);
+				mercahash_stats(thr_id, mh_meter, work.height, mh_runtime::Clock::now());
+				pthread_mutex_lock(&stats_lock);
+				double total = 0;
+				for (int i = 0; i < opt_n_threads; ++i) total += thr_hashrates[i];
+				global_hashrate = llround(total);
+				pthread_mutex_unlock(&stats_lock);
+				continue;
+			}
+			mh_pending = false;
 		}
 
 		max64 *= (uint32_t)thr_hashrates[thr_id];
@@ -3725,6 +4141,8 @@ static void *miner_thread(void *userdata)
 			rc = scanhash_hoosat(thr_id, &work, max_nonce, &hashes_done);
 			break;
 		case ALGO_MERCAHASH:
+			max_nonce = mh_thermal.last_nonce(work.data[19], max_nonce);
+			mh_scan_start = mh_runtime::Clock::now();
 			rc = scanhash_mercahash(thr_id, &work, max_nonce, &hashes_done);
 			if (rc < 0) {
 				free_mercahash(thr_id);
@@ -3956,7 +4374,14 @@ static void *miner_thread(void *userdata)
 			cgpu->monitor.sampling_flag = false;
 		}
 
-		if (diff.tv_usec || diff.tv_sec) {
+		if (opt_algo == ALGO_MERCAHASH) {
+			const auto now = mh_runtime::Clock::now();
+			const double verify = mercahash_verify_seconds(thr_id);
+			// A full share buffer may return before the end of the launched batch.
+			mh_thermal.record_batch(mh_scan_start, now, verify, rc == MAX_NONCES ? 0 : hashes_done);
+			mh_meter.add(hashes_done, rc, verify);
+			mercahash_stats(thr_id, mh_meter, work.height, now);
+		} else if (diff.tv_usec || diff.tv_sec) {
 			double dtime = (double) diff.tv_sec + 1e-6 * diff.tv_usec;
 
 			/* hashrate factors for some algos */
@@ -4026,7 +4451,13 @@ static void *miner_thread(void *userdata)
 		if (!dual_stream_mode && !opt_quiet && loopcnt > 1 && (opt_algo != ALGO_NEBHASH || thr_hashrates[thr_id] > 0) &&
 		    (time(NULL) - tm_rate_log) > opt_maxlograte) {
 			format_hashrate(thr_hashrates[thr_id], s);
-			gpulog(LOG_INFO, thr_id, "%s, %s", device_name[dev_id], s);
+			if (opt_algo == ALGO_MERCAHASH) {
+				const auto now = mh_runtime::Clock::now();
+				gpulog(LOG_INFO, thr_id, "%s, %s (session %.2f H/s, %" PRIu64 " hashes in %.2f s, CPU verify %.2f s, batch %lu, duty %d%%, scan %.1f ms)",
+				       device_name[dev_id], s, mh_meter.average(now), mh_meter.total,
+				       mh_meter.elapsed(now), mh_meter.verification, hashes_done, mh_thermal.duty, mh_thermal.measured_ms);
+			} else
+				gpulog(LOG_INFO, thr_id, "%s, %s", device_name[dev_id], s);
 			tm_rate_log = time(NULL);
 		}
 
@@ -4034,7 +4465,7 @@ static void *miner_thread(void *userdata)
 		if (firstwork_time && thr_id == (opt_n_threads - 1)) {
 			double hashrate = 0.;
 			pthread_mutex_lock(&stats_lock);
-			for (int i = 0; i < opt_n_threads && thr_hashrates[i]; i++)
+			for (int i = 0; i < opt_n_threads && (opt_algo == ALGO_MERCAHASH || thr_hashrates[i]); i++)
 				hashrate += stats_get_speed(i, thr_hashrates[i]);
 			pthread_mutex_unlock(&stats_lock);
 			// throttled like the per-GPU rate line: fast algos return from
@@ -5279,6 +5710,13 @@ void parse_arg(int key, char *arg)
 	case 1025: // cuda-schedule
 		opt_cudaschedule = atoi(arg);
 		break;
+	case 1291: // mercahash-fan-helper takes precedence over direct control
+		opt_mercahash_helper = true;
+		opt_mercahash_fan = true;
+		break;
+	case 1219: // mercahash-fan
+		opt_mercahash_fan = true;
+		break;
 	case 1060: // max-temp
 		max_temp_configured = true;
 		d = atof(arg);
@@ -5473,6 +5911,7 @@ static void parse_cmdline(int argc, char *argv[])
 		if (key < 0)
 			break;
 
+		if (key == 1291) mercahash_helper_cli = true;
 		parse_arg(key, optarg);
 	}
 	if (optind < argc) {
@@ -5517,9 +5956,11 @@ static void parse_single_opt(int opt, int argc, char *argv[])
 // A signal can interrupt the thread holding the logging or share mutex.
 // Wake a normal thread to join workers and print the final report.
 static sem_t dual_interrupt;
-static void dual_sigint(int)
+static volatile sig_atomic_t shutdown_signal = SIGINT;
+static void dual_sigint(int sig)
 {
 	const int saved = errno;
+	shutdown_signal = sig;
 	sem_post(&dual_interrupt);
 	errno = saved;
 }
@@ -5528,7 +5969,7 @@ static void *dual_shutdown_thread(void *)
 {
 	while (sem_wait(&dual_interrupt) != 0)
 		if (errno != EINTR) return NULL;
-	applog(LOG_INFO, "SIGINT received, exiting");
+	applog(LOG_INFO, "%s received, exiting", shutdown_signal == SIGTERM ? "SIGTERM" : "SIGINT");
 	proper_exit(EXIT_CODE_KILLED);
 	return NULL;
 }
@@ -5616,12 +6057,69 @@ static bool prepare_dual_gpu(int device)
 }
 #endif
 
+#if defined(__linux__) && defined(USE_WRAPNVML)
+// Standalone mode also accepts an explicit UUID for older installations.
+static bool detect_mercahash_fan(const char *selector, char (&uuid)[41])
+{
+	int count = 0;
+	const auto rc = cudaGetDeviceCount(&count);
+	if (rc != cudaSuccess || count < 1) {
+		fprintf(stderr, "MercaHash: no visible CUDA GPU (%s). You can specify a GPU UUID.\n",
+		        rc == cudaSuccess ? "empty device list" : cudaGetErrorString(rc));
+		return false;
+	}
+	const int selected = mh_fan::fan_index(selector, count);
+	if (selected < 0)
+		fprintf(stderr, "Choose a CUDA device with --mercahash-fan-start INDEX or GPU-<UUID>:\n");
+	for (int i = 0; i < count; ++i) {
+		if (selected >= 0 && selected != i) continue;
+		cudaDeviceProp props{};
+		if (cudaGetDeviceProperties(&props, i) != cudaSuccess ||
+		    !mh_fan::format_uuid(props.uuid.bytes, uuid)) {
+			fprintf(stderr, "GPU #%d: cannot read CUDA UUID. Specify a GPU UUID manually.\n", i);
+			continue;
+		}
+		fprintf(stderr, "GPU #%d: %s (%s)\n", i, props.name, uuid);
+		if (selected == i) return true;
+	}
+	return false;
+}
+
+static int start_mercahash_fan(int argc, char **argv)
+{
+	char detected[41] = {};
+	const char *uuid = argc == 3 ? argv[2] : "";
+	if (argc == 2 || (argc == 3 && *uuid >= '0' && *uuid <= '9')) {
+		if (!detect_mercahash_fan(argc == 2 ? nullptr : uuid, detected))
+			return EXIT_FAILURE;
+		uuid = detected;
+	}
+	bool valid = strlen(uuid) == 40 && !strncmp(uuid, "GPU-", 4);
+	for (int i = 4; valid && i < 40; ++i) {
+		const bool dash = i == 12 || i == 17 || i == 22 || i == 27;
+		valid = dash ? uuid[i] == '-' : strchr("0123456789abcdefABCDEF", uuid[i]) != nullptr;
+	}
+	if (!valid || geteuid() == 0) {
+		fprintf(stderr, "Run as a normal user: ccminer --mercahash-fan-start [INDEX|GPU-<UUID>]\n");
+		return EXIT_FAILURE;
+	}
+	execl("/usr/bin/sudo", "sudo", "--", "/usr/bin/python3", "-I", "-S", "-c",
+	      mh_fan::script, uuid, (char *)nullptr);
+	perror("MercaHash fan watchdog: sudo");
+	return EXIT_FAILURE;
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	struct thr_info *thr;
 	int i;
 
 #ifdef __linux__
+#ifdef USE_WRAPNVML
+	if (argc >= 2 && !strcmp(argv[1], "--mercahash-fan-start"))
+		return start_mercahash_fan(argc, argv);
+#endif
 	if (argc == 2 && !strcmp(argv[1], "--dual-check"))
 		return prepare_dual_gpu(0) ? 0 : 1;
 #endif
@@ -5831,15 +6329,17 @@ int main(int argc, char *argv[])
 #ifndef WIN32
 	/* Always catch Ctrl+C */
 #ifdef __linux__
-	if (dual_stream_mode) {
+	if (dual_stream_mode || opt_mercahash_fan) {
 		pthread_t shutdown_thread;
 		if (sem_init(&dual_interrupt, 0, 0) ||
 		    pthread_create(&shutdown_thread, NULL, dual_shutdown_thread, NULL)) {
-			applog(LOG_ERR, "Failed to initialize dual shutdown handler");
+			applog(LOG_ERR, "Failed to initialize shutdown handler");
 			return EXIT_CODE_SW_INIT_ERROR;
 		}
 		pthread_detach(shutdown_thread);
 		signal(SIGINT, dual_sigint);
+		if (opt_mercahash_fan)
+			signal(SIGTERM, dual_sigint);
 	} else
 #endif
 		signal(SIGINT, signal_handler);
@@ -5907,6 +6407,10 @@ int main(int argc, char *argv[])
 	thr_info = (struct thr_info *)calloc(opt_n_threads + 5, sizeof(*thr));
 	if (!thr_info)
 		return EXIT_CODE_SW_INIT_ERROR;
+
+#if defined(__linux__) && defined(USE_WRAPNVML)
+	mh_fan::launch_helpers(active_gpus);
+#endif
 
 	/* longpoll thread */
 	longpoll_thr_id = opt_n_threads + 1;
@@ -6068,6 +6572,13 @@ int main(int argc, char *argv[])
 		}
 	}
 #endif
+	if (opt_mercahash_fan) {
+#if defined(__linux__) && defined(USE_WRAPNVML)
+		mh_fan::start();
+#else
+		applog(LOG_WARNING, "--mercahash-fan requires Linux with NVML support");
+#endif
+	}
 	/* start mining threads */
 	for (i = 0; i < opt_n_threads; i++) {
 		thr = &thr_info[i];
@@ -6099,6 +6610,9 @@ int main(int argc, char *argv[])
 	pthread_join(thr_info[work_thr_id].pth, NULL);
 
 	abort_flag = true;
+#if defined(__linux__) && defined(USE_WRAPNVML)
+	if (opt_mercahash_fan) mh_fan::stop();
+#endif
 
 	/* wait for mining threads */
 	for (i = 0; i < opt_n_threads; i++) {
