@@ -287,7 +287,7 @@ MercaHash V2 (Mercatura)
 Run a five-minute offline benchmark on GPU 0 with
 `./ccminer -a mercahash -d 0 --benchmark --time-limit=300`.
 
-Adaptive Thermal Control V5 checks each GPU between batches and about every
+Adaptive Thermal Control V6 checks each GPU between batches and about every
 200 ms while cooling. The default pause threshold is 78°C. Mining resumes at
 75°C or below. Temperature readings take priority over trend estimates.
 The default maximums before trend and recovery adjustments are
@@ -310,29 +310,40 @@ ceiling in five-point steps at most once every five seconds, down to 15%.
 It raises that ceiling by five points at a time after five seconds at or
 below 75°C without a rapid rise. Each GPU tracks its own ceiling in memory.
 
-V5 measures scan wall time minus CPU verification. It skips the first
+V6 measures scan wall time minus CPU verification. It skips the first
 timing (setup and self-test) and scans that fill the share buffer early.
 At the default limit, target scan times are 150 ms at 70–73°C, 110 ms at
-74°C, 85 ms at 75°C, 60 ms at 76°C and 40 ms at 77°C. Long scans reduce
-the next batch by one supported size, down to eight hashes. A rising
-temperature at 75°C also caps the batch at 48. The controller cannot
-interrupt an in-flight scan.
+74°C, 85 ms at 75°C, 60 ms at 76°C and 40 ms at 77°C.
+
+For full 16, 24 and 32 hash batches over budget, V6 first reduces duty by
+up to five percentage points, subject to the existing temperature ceilings.
+It holds that reduction for two seconds after the last slow scan. At 75–76°C
+a 90 ms scan alone no longer forces a smaller batch. Scans over budget and
+over 100 ms must persist for at least three seconds and three consecutive
+full scans before a step down. Larger batches, scans above 150 ms in the
+controlled range, and readings within 1°C of the limit can trigger immediate
+reductions. At 78°C the worker pauses regardless of scan time. An in-flight
+scan cannot be interrupted.
 
 After a thermal pause, duty starts at up to 40% with at most 16 hashes.
 A trip on a small batch or repeated overheating within 30 seconds can
 reduce this to eight. Each GPU remembers its own duty and batch limits.
-After a reduction, V5 normally waits for five seconds of headroom at 75°C or below
-without a rapid rise before probing the next size. It requires a completed
-batch at the current cap with at least 15% timing headroom when in the
-temperature-controlled range. A gap in readings over two seconds restarts
-the wait. Smaller tuned sizes and nonce ranges always take priority.
+After a reduction, V6 normally waits for five seconds of headroom at 75°C
+or below without a rapid rise before probing the next size. Full scans up
+to 95 ms can recover from 16 to 24 and then 32. Other growth normally
+requires 15% timing headroom in the controlled range. Gaps over two seconds
+restart the wait. Smaller tuned sizes and nonce ranges always take priority.
+
+A `keeping batch` line records a duty adjustment. A lower thermal batch cap
+is logged immediately with the old and new caps, duty, temperature, scan
+time and reason. A short nonce range alone does not change the thermal cap.
 
 At the eight-hash floor, the normal scan budget can prevent recovery.
-V5 can try 16 hashes after ten seconds with at least 2°C of headroom,
+V6 can try 16 hashes after ten seconds with at least 2°C of headroom,
 no rapid rise or sampling gaps and at least four eight-hash measurements.
 It compares three 16-hash scans to the moving average at eight. It keeps
 16 only for a gain of at least 5% in hashes per scan second. A scan over
-100 ms ends the trial or its accepted setting. A failed comparison delays
+100 ms during a trial ends it. Once accepted, 16 follows the normal duty-first policy. A failed comparison delays
 the next trial for 30 seconds. At 76°C a stable card can recover from 15%
 to 20% duty separately. The extra allowance ends at 77°C. At 78°C the
 pause takes precedence over probing. These thresholds follow the configured
@@ -345,11 +356,11 @@ An incomplete window shows `--`. History resets on a pool or algorithm
 switch. The timed summary also prints these rates.
 
 The GPU log includes batch size, duty and scan time. With `--time-limit`,
-look for `MercaHash V5 summary` at timeout in pool or benchmark mode.
+look for `MercaHash V6 summary` at timeout in pool or benchmark mode.
 It reports completed hashes per elapsed second including cooling, thermal
 pause count and duration (including an unfinished pause), and time-weighted
 mean and peak sampled temperatures. The mean excludes unavailable readings
-and gaps over two seconds. V5 does not automatically change power limits.
+and gaps over two seconds. V6 does not automatically change power limits.
 
 The driver controls the fan by default.
 A missing temperature reading pauses that worker. Set `--max-temp` and

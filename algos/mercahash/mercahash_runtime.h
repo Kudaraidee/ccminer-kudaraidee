@@ -74,6 +74,12 @@ struct Thermal {
     double measured_ms = 0;
     bool scanned = false;
     SmallBatchTrial trial;
+    const char *reduction = nullptr;
+    Clock::time_point pressure_since{}, duty_hold{};
+    unsigned slow_scans = 0;
+    int held_duty = 100;
+    double budget_ms = 0;
+    bool duty_first = false;
 
     static unsigned smaller(unsigned n)
     {
@@ -92,12 +98,15 @@ struct Thermal {
 
     void update(double temp, double limit, double resume, Clock::time_point now)
     {
+        reduction = nullptr;
+        duty_first = false;
         if (limit <= 0) {
             *this = Thermal{};
             return;
         }
         missing = !(temp > 0 && temp < 150);
         if (missing) {
+            reduction = "temperature unavailable";
             duty = 0;
             return;
         }
@@ -124,13 +133,15 @@ struct Thermal {
             cooling = true;
         }
         if (cooling && temp > resume) {
+            reduction = "thermal limit";
             duty = 0;
             return;
         }
         const bool gap = initialized && now - last_read > seconds(2);
         last_read = now;
         if (!initialized || cooling || duty == 0) {
-            measured_count = 0;
+            measured_count = slow_scans = 0;
+            duty_hold = now;
             trial.reset(now);
             const bool restarting = cooling || duty == 0;
             if (cooling) {
@@ -141,7 +152,10 @@ struct Thermal {
             cooling = false;
             initialized = true;
             duty = restarting ? 40 : margin <= 8 ? 55 : 100;
-            if (restarting || margin <= 4) burst = 16;
+            if (restarting || margin <= 4) {
+                burst = 16;
+                reduction = restarting ? "cooling recovery" : "warm start";
+            }
             next_raise = now + seconds(restarting ? 2 : 1);
             next_grow = now + seconds(restarting ? 5 : 2);
             sample_start = rising_until = now;
@@ -165,10 +179,19 @@ struct Thermal {
         // Do not increase both batch and duty during the comparison.
         const bool eligible = margin >= 2 && !rising && !gap;
         if (!eligible || burst > 16) {
-            if (!eligible && (trial.probing || trial.accepted)) burst = 8;
+            if (!eligible && (trial.probing || (trial.accepted && (margin <= 1 || gap)))) {
+                burst = 8;
+                reduction = gap ? "sensor gap during trial" : margin <= 1 ? "trial near thermal limit" : "rapid rise during trial";
+            }
             trial.reset(now);
         } else if (burst == 8 || trial.probing || trial.accepted) {
-            trial.sample(now, measured_count, measured_ms, burst);
+            const bool was_probing = trial.probing;
+            const unsigned before = burst;
+            // Once validated, 16 follows the same duty-first policy as 24/32.
+            if (!trial.accepted) trial.sample(now, measured_count, measured_ms, burst);
+            if (burst < before)
+                reduction = measured_ms > 100 ? "trial scan over 100 ms" :
+                            was_probing && measured_count != 16 ? "incomplete trial" : "trial gain below 5%";
             if (trial.probing && learned_burst < 16) learned_burst = 16;
         }
         if (margin <= 1 && duty <= 30 && now >= next_cut) {
@@ -196,6 +219,34 @@ struct Thermal {
         if (learned < cap) cap = learned;
         if (low_recovery && margin < 3) cap = 20;
         else if (low_recovery && cap < 20) cap = 20;
+        // On Pascal, 8, 16, 24 and 32 hashes can all cost about 90 ms.
+        // Space out full batches before reducing parallelism. Do not treat
+        // short nonce tails or idle sensor polls as additional slow scans.
+        budget_ms = margin <= 1 ? 40 : margin <= 2 ? 60 :
+                    margin <= 3 ? 85 : margin <= 4 ? 110 : 150;
+        const bool full = fresh && measured_count >= 16 &&
+                          (burst == UINT32_MAX || measured_count == burst);
+        const bool slow = full && margin <= 8 && measured_ms > budget_ms;
+        const bool preferred = measured_count >= 16 && measured_count <= 32;
+        const bool critical = margin <= 1 || measured_ms > 150;
+        const bool pressure = slow && preferred && !critical && !trial.probing;
+        if (gap || (fresh && (!pressure || measured_ms <= 100))) slow_scans = 0;
+        if (pressure && !gap) {
+            if (now >= duty_hold) {
+                // Hold one reduction across idle polls instead of taking
+                // another five points from each consecutive scan.
+                held_duty = duty > 20 ? duty - 5 : (measured_ms <= 100 ? 20 : 15);
+                duty_first = held_duty < duty;
+                next_grow = now + seconds(5);
+            }
+            duty_hold = now + seconds(2);
+            if (measured_ms > 100) {
+                if (!slow_scans) pressure_since = now;
+                ++slow_scans;
+            }
+        }
+        const bool persistent = slow_scans >= 3 && now - pressure_since >= seconds(3);
+        if (now < duty_hold && held_duty < cap) cap = held_duty;
         if (duty > cap) {
             duty = cap;
             next_raise = now + seconds(2);
@@ -207,31 +258,38 @@ struct Thermal {
             next_raise = now + seconds(1);
         }
 
-        // Only consume a timing once. Near the limit trim long scans one
-        // supported tier at a time, without extrapolating throughput from
-        // small batches (GPU parallelism makes that model unreliable).
-        const double budget_ms = margin <= 1 ? 40 : margin <= 2 ? 60 :
-                                 margin <= 3 ? 85 : margin <= 4 ? 110 : 150;
-        const bool protected_trial = trial.probing || trial.accepted;
-        const bool slow = fresh && margin <= 8 && measured_ms > budget_ms && !protected_trial;
         unsigned ceiling = margin <= 1 ? 16u : margin <= 2 ? 32u :
                            margin <= 3 && rising ? 48u : UINT32_MAX;
-        if (slow && smaller(measured_count) < ceiling)
+        const char *reason = margin <= 1 ? "within 1 C of limit" :
+                             margin <= 2 ? "within 2 C of limit" : "rapid temperature rise";
+        if (slow && (!preferred || critical || persistent) && smaller(measured_count) < ceiling) {
             ceiling = smaller(measured_count);
-        if (margin < 3 || rising || slow || gap) next_grow = now + seconds(5);
+            reason = measured_ms > 150 ? "scan over 150 ms" :
+                     margin <= 1 ? "slow scan near thermal limit" :
+                     persistent ? "slow scans after duty reduction" : "large batch over scan budget";
+        }
+        // A 90 ms scan at 75 C is a good candidate for 16 -> 24 -> 32,
+        // but never grow during sustained pressure or a rising trend.
+        const bool efficient = burst >= 16 && burst < 32 && measured_ms <= 95;
+        if (margin < 3 || rising || (slow && !efficient) || gap) next_grow = now + seconds(5);
         if (ceiling < burst) {
             burst = ceiling;
+            reduction = reason;
+            if (burst == 8) trial.reset(now, 30);
+            slow_scans = 0;
             next_grow = now + seconds(5);
         } else if (fresh && !trial.probing && now >= next_grow && measured_count == burst &&
                    (burst != 8 || margin > 3) &&
-                   (margin > 8 || measured_ms <= budget_ms * 0.85)) {
-            // Probe a larger batch only after sustained headroom, not just
-            // because a timer expired while no jobs were available.
+                   (efficient || margin > 8 || measured_ms <= budget_ms * 0.85)) {
             burst = larger(burst);
+            if (burst > 16) trial.reset(now);
             if (burst > learned_burst) learned_burst = burst;
             next_grow = now + seconds(5);
         }
-        if (burst > learned_burst) burst = learned_burst;
+        if (burst > learned_burst) {
+            burst = learned_burst;
+            reduction = "previous thermal trip";
+        }
         measured_count = 0;
     }
 

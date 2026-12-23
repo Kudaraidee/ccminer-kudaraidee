@@ -3015,18 +3015,30 @@ static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::M
 		temp = gpu_temp(&thr_info[thr].gpu);
 #endif
 		if (!control.initialized && !control.missing && !control.cooling)
-			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V5, limit %.1f C", limit);
+			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V6, limit %.1f C", limit);
 		const int previous = control.duty;
 		const unsigned previous_cap = control.batch_cap();
 		const bool missing = control.missing;
 		control.update(temp, limit, opt_resume_temp, now);
 		meter.observe(temp, control.cooling, now);
-		if (control.missing && !missing)
+		// A reduction can happen between two rate-limited status lines.
+		if (control.duty && control.batch_cap() < previous_cap) {
+			char old_cap[24] = "tuned";
+			if (previous_cap != UINT32_MAX) snprintf(old_cap, sizeof(old_cap), "%u", previous_cap);
+			gpulog(LOG_INFO, thr, "MercaHash: %.0f C, batch cap %s -> %u, duty %d%% -> %d%%, scan %.1f ms, reason: %s",
+			       temp, old_cap, control.batch_cap(), previous, control.duty, control.measured_ms,
+			       control.reduction ? control.reduction : "thermal recovery");
+			control.next_log = now + seconds(2);
+		} else if (control.duty_first && control.duty < previous && now >= control.next_log) {
+			gpulog(LOG_INFO, thr, "MercaHash: %.0f C, keeping batch %u, duty %d%% -> %d%%, scan %.1f ms over %.1f ms target",
+			       temp, control.last_batch, previous, control.duty, control.measured_ms, control.budget_ms);
+			control.next_log = now + seconds(2);
+		} else if (control.missing && !missing)
 			gpulog(LOG_WARNING, thr, "MercaHash: temperature unavailable, paused (--max-temp=0 disables protection)");
 		else if (!control.missing && (missing || (previous == 0) != (control.duty == 0) ||
 		         ((previous != control.duty || previous_cap != control.batch_cap()) && now >= control.next_log))) {
 			if (!control.duty)
-				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty 0%% (cooling)", temp);
+				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty 0%% (cooling), reason: thermal limit %.1f C", temp, limit);
 			else if (control.batch_cap() == UINT32_MAX)
 				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty %d%%, tuned batch", temp, control.duty);
 			else
@@ -3083,7 +3095,7 @@ static void mercahash_summary()
 		if (session.valid_seconds > 0)
 			snprintf(temperatures, sizeof(temperatures), "avg %.1f C, peak %.0f C",
 			         session.degree_seconds / session.valid_seconds, session.peak_temp);
-		gpulog(LOG_NOTICE, i, "MercaHash V5 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
+		gpulog(LOG_NOTICE, i, "MercaHash V6 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
 		       session.average(now), session.total, session.elapsed(now), session.pauses,
 		       session.cooling_seconds(now), temperatures);
 		gpulog(LOG_NOTICE, i, "%s", report);

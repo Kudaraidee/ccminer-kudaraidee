@@ -198,6 +198,46 @@ int main()
     for (int i = 0; i < 3; ++i) inefficient.sample(zero, 16, 90, size);
     assert(size == 8 && !inefficient.accepted);
 
+    // V5 log: 16/24/32 scans cost 89-93 ms. Keep parallelism at
+    // 74-76 C and reduce duty first, including across idle rechecks.
+    Thermal pascal;
+    pascal.update(75, 78, 0, zero);
+    for (int i = 1; i <= 20; ++i) {
+        int ms = pascal.batch_cap() == 16 ? 89 : pascal.batch_cap() == 24 ? 90 : 92;
+        scan(pascal, i, ms, 75);
+        assert(pascal.batch_cap() >= 16 && pascal.batch_cap() <= 32);
+        if (i == 2) assert(pascal.duty_first && pascal.duty < 55 && pascal.batch_cap() == 16);
+    }
+    assert(pascal.batch_cap() == 32);
+    for (int i = 21; i <= 80; ++i) {
+        scan(pascal, i, 92, i % 2 ? 74 : 76);
+        assert(pascal.batch_cap() == 32 && pascal.duty <= 50);
+    }
+    Thermal over = pascal;
+    scan(over, 81, 115, 76);
+    assert(over.batch_cap() == 32 && !over.reduction);
+    for (int i = 0; i < 5; ++i)
+        over.update(76, 78, 0, zero + seconds(81) + milliseconds(i*100));
+    assert(over.slow_scans == 1 && over.batch_cap() == 32);
+    scan(over, 82, 92, 76);
+    assert(over.slow_scans == 0);
+    for (int i = 83; i <= 86; ++i) {
+        scan(over, i, 115, 76);
+        assert(over.batch_cap() == (i < 86 ? 32u : 24u));
+    }
+    assert(over.reduction && strstr(over.reduction, "after duty"));
+    scan(over, 87, 160, 75);
+    assert(over.batch_cap() == 16 && strstr(over.reduction, "150 ms"));
+    scan(pascal, 81, 92, 77);
+    assert(pascal.batch_cap() == 16 && pascal.duty <= 30 && pascal.reduction);
+    scan(pascal, 82, 92, 78);
+    assert(pascal.cooling && !pascal.duty && !pascal.batch_cap());
+    assert(!strcmp(pascal.reduction, "thermal limit"));
+    pascal.update(76, 78, 0, zero + seconds(83));
+    assert(pascal.cooling);
+    pascal.update(75, 78, 0, zero + seconds(84));
+    assert(!pascal.cooling && pascal.batch_cap() <= 16);
+
     Rolling rates;
     char report[160];
     rates.record(zero + seconds(1), 600);
