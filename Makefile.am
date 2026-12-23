@@ -10,7 +10,7 @@ endif
 EXTRA_DIST		= core/dual_sha3t.hpp core/dual_fused.hpp core/dual_ratio.hpp cuda/dual_fused.h cuda/fused_index.hpp tests/test_fused.cpp tests/test_fused_queue.cpp core/dual_tuning.hpp cuda/dual_stream.cuh tests/dual_stratum.cpp tests/dual_gpu.py tests/dual_api_gpu.py tests/test_dual_api.cpp tests/dual_summary.py tests/test_dual_summary.py tests/fake_cuda/cuda_runtime.h tests/test_stream.cpp tests/test_dual_tuning.cpp core/dual_active.hpp tests/test_dual_active.cpp core/dual_thermal.hpp tests/test_dual_thermal.cpp \
 			  dual.py tests/test_dual.py autogen.sh README.md README.txt LICENSE.txt \
 			  algos/mercahash/COPYING algos/mercahash/mercahash.h algos/mercahash/mercahash_oracle.cpp \
-			  algos/mercahash/test_scan.cpp \
+			  algos/mercahash/test_scan.cpp algos/mercahash/test_cpu.cpp \
 			  ccminer-kudaraidee.sln ccminer-kudaraidee.vcxproj ccminer-kudaraidee.vcxproj.filters \
 			  ccminer-kudaraidee-cuda12.vcxproj algos/hoohash/gen_fx_consts.py \
 			  compat/gettimeofday.c compat/getopt/getopt_long.c compat/glibc_compat.h compat/glibc_fmod_compat.s
@@ -63,6 +63,7 @@ ccminer_SOURCES	= compat/glibc_fmod_compat.s compat/elist.h miner.h compat.h \
 			  algos/progpow_multi/ppmulti_bridge.cpp \
 			  algos/hoohash/cuda_hoohashv110.cu algos/hoohash/hoohash.cu \
 			  algos/hoohash/hoohash_device.cuh algos/hoohash/hoohash_fx.cuh algos/hoohash/hoosat_ref.h \
+			  algos/mercahash/mercahash_cpu.cpp algos/mercahash/cuda/mercahash_tune.h \
 			  algos/mercahash/cuda/mercahash.cu algos/mercahash/cuda/mercahash_gpu_specialized.h \
 			  algos/mercahash/cuda/mercahash_v2_kernels.cuh \
 			  algos/evohash/evohash.cu \
@@ -278,7 +279,8 @@ algos/hoohash/cuda_hoohashv110.o: algos/hoohash/cuda_hoohashv110.cu \
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 --fmad=false --prec-div=true --prec-sqrt=true --ftz=false -o $@ -c $<
 
 algos/mercahash/cuda/mercahash.o: algos/mercahash/cuda/mercahash.cu \
-	algos/mercahash/cuda/mercahash_gpu_specialized.h algos/mercahash/cuda/mercahash_v2_kernels.cuh
+	algos/mercahash/cuda/mercahash_gpu_specialized.h algos/mercahash/cuda/mercahash_v2_kernels.cuh \
+	algos/mercahash/cuda/mercahash_tune.h algos/mercahash/mercahash.h
 	$(NVCC) $(nvcc_FLAGS) --maxrregcount=128 -Xptxas -dlcm=ca -o $@ -c $<
 
 algos/hoohash/hoohash.o: algos/hoohash/hoohash.cu algos/hoohash/hoosat_ref.h

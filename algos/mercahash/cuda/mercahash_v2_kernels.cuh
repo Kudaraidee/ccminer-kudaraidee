@@ -395,12 +395,12 @@ __device__ __forceinline__ void bind_round8(mh_u64& a,mh_u64& b,unsigned j,unsig
     bind_arx8(a,b,j,mask,false); bind_arx8(a,b,j,mask,true);
 }
 __global__ void research_bind(mh_u64* states,mh_u64* scratchpad,unsigned count,unsigned begin,unsigned end) {
-    // 8 hashes per block: each warp (32 threads) processes 1 hash using only
+    // Each warp (32 threads) processes 1 hash using only
     // lanes 0-7, exactly as the original 32-thread single-hash kernel did.
     const unsigned warpId = threadIdx.x / 32;
     const unsigned laneId = threadIdx.x % 32;
     const unsigned j = laneId & 7;           // 0..7, same as original threadIdx.x&7
-    const unsigned id = blockIdx.x * 8 + warpId;
+    const unsigned id = blockIdx.x * (blockDim.x / 32) + warpId;
     if(id >= count) return;
     const unsigned mask = 0xffffffffu;
     mh_u64 a = states[id*16+j], b = states[id*16+8+j];

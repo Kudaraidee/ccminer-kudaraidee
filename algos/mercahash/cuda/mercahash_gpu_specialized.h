@@ -189,11 +189,16 @@ MH_INLINE Line ReadLine(MH_GLOBAL mh_u64 *scratchpad, mh_u64 line_index, unsigne
     // Coalesced 128-bit reads through the read-only data cache (__ldg).
     // Four ulonglong2 loads cover the full 64-byte line with aligned accesses.
     const mh_u64 base = (mh_u64)id * MH_LINE_COUNT * 8 + line_index * 8;
+#ifdef MH_CUDA
     const ulonglong2 *src = reinterpret_cast<const ulonglong2 *>(scratchpad + base);
     ulonglong2 *dst = reinterpret_cast<ulonglong2 *>(result.v);
     #pragma unroll
     for (unsigned j = 0; j < MH_LINE_WORDS / 2; ++j)
         dst[j] = __ldg(&src[j]);
+#else
+    for (unsigned j = 0; j < MH_LINE_WORDS; ++j)
+        result.v[j] = scratchpad[base + j];
+#endif
     return result;
 }
 MH_INLINE void WriteLine(MH_GLOBAL mh_u64 *scratchpad, mh_u64 line_index, Line line, unsigned stride, unsigned id)
@@ -311,7 +316,11 @@ MH_INLINE void BindScratchpad(mh_u64 *state, MH_GLOBAL mh_u64 *scratchpad, unsig
             Line block_accumulator = {{0}};
               MH_GROUP_SYNC();
 
+#ifdef MH_CUDA
             for (mh_u64 line = MH_LANE; line < MH_BIND_BLOCK_LINES; line += 32) {
+#else
+            for (mh_u64 line = 0; line < MH_BIND_BLOCK_LINES; ++line) {
+#endif
                 const mh_u64 current_line = base_line + line;
 
                 const mh_u64 previous_line = previous_block * MH_BIND_BLOCK_LINES +
@@ -353,6 +362,7 @@ MH_INLINE void BindScratchpad(mh_u64 *state, MH_GLOBAL mh_u64 *scratchpad, unsig
             // All 64 lines must be written before the next block.
             MH_GROUP_SYNC();
 
+#ifdef MH_CUDA
             // XOR is associative: combine all 32 lane accumulators.
             for (unsigned delta = 16; delta != 0; delta >>= 1) {
                 for (unsigned j = 0; j < MH_LINE_WORDS; ++j) {
@@ -366,6 +376,7 @@ MH_INLINE void BindScratchpad(mh_u64 *state, MH_GLOBAL mh_u64 *scratchpad, unsig
                 }
             }
 
+#endif
             for (mh_u64 j = 0; j < MH_LINE_WORDS; ++j) {
                 state[j] ^= block_accumulator.v[j] + reference_seed;
 

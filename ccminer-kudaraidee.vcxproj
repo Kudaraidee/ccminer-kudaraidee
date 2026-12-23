@@ -453,6 +453,7 @@
     </CudaCompile>
     <CudaCompile Include="algos\hoohash\hoohash.cu" />
     <CudaCompile Include="algos\mercahash\cuda\mercahash.cu" />
+    <ClCompile Include="algos\mercahash\mercahash_cpu.cpp" />
     <CudaCompile Include="algos\evohash\evohash.cu" />
     <CudaCompile Include="algos\ghostrider\ghostrider.cu" />
     <CudaCompile Include="algos\mike\mike.cu" />
