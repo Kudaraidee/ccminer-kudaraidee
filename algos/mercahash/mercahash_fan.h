@@ -117,15 +117,6 @@ struct Fans {
     nvmlDevice_t device = nullptr;
     unsigned count = 0, owned = 0, target = 0;
     bool disabled = false;
-    long long lower_after = 0;
-
-    static unsigned curve(unsigned temp)
-    {
-        if (temp >= 74) return 100;
-        if (temp <= 55) return 50;
-        return 50 + 2 * (temp - 55);
-    }
-
     // Keep failed resets marked so subsequent polls and shutdown retry them.
     nvmlReturn_t release(const Driver &api)
     {
@@ -145,11 +136,11 @@ struct Fans {
         return error;
     }
 
-    nvmlReturn_t update(const Driver &api, unsigned temp, long long now_ms)
+    nvmlReturn_t update(const Driver &api, unsigned temp)
     {
-        if (disabled || !temp || temp >= 150 || temp < 50)
+        if (disabled || !temp || temp >= 150)
             return release(api);
-        const unsigned requested = curve(temp);
+        if (target == 100) return NVML_SUCCESS;
         if (!owned && !x.selected) {
             unsigned n = 0;
             auto rc = api.count(device, &n);
@@ -165,12 +156,7 @@ struct Fans {
                 if (policy != 0) return NVML_ERROR_IN_USE;
             }
         }
-        // Respond to rising heat immediately. A brief cooling pause must
-        // not drop fan speed right before the next mining batch.
-        if (requested >= target) lower_after = now_ms + 5000;
-        if (requested == target || (requested < target && now_ms < lower_after))
-            return NVML_SUCCESS;
-        const unsigned next = requested < target && target - requested > 5 ? target - 5 : requested;
+        constexpr unsigned next = 100;
         if (x.selected) {
             const auto rc = x.apply(next, owned);
             if (rc != NVML_SUCCESS) return rc;
@@ -182,7 +168,6 @@ struct Fans {
             }
         }
         target = next;
-        lower_after = now_ms + 5000;
         return NVML_SUCCESS;
     }
 };

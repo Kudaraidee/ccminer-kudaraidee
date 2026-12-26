@@ -62,7 +62,7 @@ class Control:
         self.gpu = gpu
         self.owned = set()
         self.target = 0
-        self.lower_after = self.report_at = 0
+        self.report_at = 0
         self.low_since = None
 
     def restore(self):
@@ -88,27 +88,16 @@ class Control:
         temp = self.gpu.read("GetTemperature", 0)
         if not 0 < temp < 150:
             raise RuntimeError("Invalid GPU temperature")
-        if temp < 50:
-            self.restore()
-            return
         if not self.owned:
             for fan in range(self.gpu.count):
                 if self.gpu.read("GetFanControlPolicy_v2", fan) != 0:
                     raise RuntimeError("Fan already in manual mode. Leaving existing policy alone.")
-        requested = 100 if temp >= 74 else max(50, 50 + 2 * (temp - 55))
-        if requested >= self.target:
-            self.lower_after = now + 5
-        elif now < self.lower_after:
-            requested = self.target
-        else:
-            requested = max(requested, self.target - 5)
-        changed = requested != self.target
+        changed = self.target != 100
         if changed:
             for fan in range(self.gpu.count):
-                self.gpu.call("SetFanSpeed_v2", fan, requested)
+                self.gpu.call("SetFanSpeed_v2", fan, 100)
                 self.owned.add(fan)
-            self.target = requested
-            self.lower_after = now + 5
+            self.target = 100
         speeds = [self.gpu.read("GetFanSpeed_v2", fan) for fan in range(self.gpu.count)]
         if changed or now >= self.report_at:
             log(f"GPU {temp} C | fan target {self.target}% | NVML reported {speeds}%")
@@ -147,8 +136,9 @@ def supervise(conn, control, uid, stopping, clock=time.monotonic, owner=None):
                 log("Miner heartbeat expired")
                 break
             if packet is not None:
-                if packet != b"M":
+                if packet not in (b"M", b"T"):
                     break
+                # Accept legacy M and full-speed T. Neither carries a speed.
                 started = True
                 deadline = now + LEASE
             if started and now >= next_tick:

@@ -41,7 +41,7 @@ struct Batch {
 	char tune_path[512];
 	int major, minor, sm_count;
 	void *cpu_pad = nullptr;
-	double verify_seconds = 0;
+	double verify_seconds = 0, gpu_seconds = 0;
 
 	unsigned capacity;   // total device buffers allocated
 	unsigned size;       // active batch size (<= capacity, auto-tuned)
@@ -236,7 +236,9 @@ struct Batch {
 				break;
 			}
 		}
-		const bool measure = full && !tune.ready;
+		// Time the entire mining stream (including copies), excluding setup,
+		// graph capture, self-test and host-side share verification.
+		const bool measure = mining;
 		cudaError_t err;
 		if (measure && (err = cudaEventRecord(start, st)) != cudaSuccess) return err;
 		err = exec ? cudaGraphLaunch(exec, st) : enqueue(n, st, si);
@@ -246,6 +248,8 @@ struct Batch {
 		if (measure) {
 			float ms;
 			if ((err = cudaEventElapsedTime(&ms, start, stop)) != cudaSuccess) return err;
+			gpu_seconds = ms / 1000.0;
+			if (!full || tune.ready) return cudaSuccess;
 			tune.record(n, ms, capacity);
 			size = tune.batch();
 			if (tune.ready) {
@@ -305,6 +309,18 @@ Batch batches[MAX_GPUS];
 
 } // namespace
 
+// The thermal comparison must not interfere with CUDA autotuning.
+extern "C" unsigned mercahash_tuned_batch(int thr)
+{
+	const Batch &b = batches[thr];
+	return b.tune.ready ? b.size : 0;
+}
+
+extern "C" double mercahash_gpu_seconds(int thr)
+{
+	return batches[thr].gpu_seconds;
+}
+
 extern "C" double mercahash_verify_seconds(int thr)
 {
 	return batches[thr].verify_seconds;
@@ -323,7 +339,7 @@ extern "C" int scanhash_mercahash(int thr, struct work *w, uint32_t last, unsign
 	*done = 0;
 	w->valid_nonces = 0;
 	Batch &b = batches[thr];
-	b.verify_seconds = 0;
+	b.verify_seconds = b.gpu_seconds = 0;
 	cudaError_t err = cudaSetDevice(device_map[thr]);
 	if (err == cudaSuccess && !b.size) {
 		size_t available = 0, total = 0;

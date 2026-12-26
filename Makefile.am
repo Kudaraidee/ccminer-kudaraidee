@@ -8,7 +8,7 @@ JANSSON_INCLUDES=
 endif
 
 EXTRA_DIST		= core/dual_sha3t.hpp core/dual_fused.hpp core/dual_ratio.hpp cuda/dual_fused.h cuda/fused_index.hpp tests/test_fused.cpp tests/test_fused_queue.cpp core/dual_tuning.hpp cuda/dual_stream.cuh tests/dual_stratum.cpp tests/dual_gpu.py tests/dual_api_gpu.py tests/test_dual_api.cpp tests/dual_summary.py tests/test_dual_summary.py tests/fake_cuda/cuda_runtime.h tests/test_stream.cpp tests/test_dual_tuning.cpp core/dual_active.hpp tests/test_dual_active.cpp core/dual_thermal.hpp tests/test_dual_thermal.cpp \
-			  mercahash-fan-helper.py tests/test_mercahash_helper.py dual.py tests/test_dual.py autogen.sh README.md README.txt LICENSE.txt \
+			  core/gpu/monitor_sync.h tests/test_monitor_sync.cpp mercahash-fan-helper.py tests/test_mercahash_helper.py dual.py tests/test_dual.py autogen.sh README.md README.txt LICENSE.txt \
 			  algos/mercahash/COPYING algos/mercahash/mercahash.h algos/mercahash/mercahash_oracle.cpp \
 			  algos/mercahash/test_scan.cpp algos/mercahash/test_cpu.cpp algos/mercahash/test_runtime.cpp algos/mercahash/test_fan.cpp \
 			  ccminer-kudaraidee.sln ccminer-kudaraidee.vcxproj ccminer-kudaraidee.vcxproj.filters \

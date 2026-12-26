@@ -42,7 +42,7 @@ inline bool format_uuid(const char (&bytes)[16], char (&out)[41])
 }
 
 // Linux abstract sockets leave no file behind. Authenticate the helper before
-// sending a single fixed heartbeat. The miner never chooses a fan percentage.
+// sending the fixed full-speed heartbeat. The miner never chooses a fan percentage.
 struct Client {
     int fd = -1;
     long long retry = 0;
@@ -76,7 +76,7 @@ struct Client {
 
     bool pulse()
     {
-        if (fd >= 0 && send(fd, "M", 1, MSG_NOSIGNAL) == 1) return true;
+        if (fd >= 0 && send(fd, "T", 1, MSG_NOSIGNAL) == 1) return true;
         disconnect();
         return false;
     }

@@ -76,12 +76,51 @@ class TestHelper(unittest.TestCase):
         self.assertTrue(supervise(self.b, self.control, os.getuid(), stopped, owner=os.getpid()))
         self.assertCountEqual(self.gpu.resets, [0, 1])
 
-    def test_curve(self):
-        for now, temp, target in [(0, 49, 0), (1, 55, 50), (2, 65, 70), (3, 73, 86),
-                                  (4, 74, 100), (5, 70, 100), (9, 70, 95), (10, 49, 0)]:
+    def test_cold_spinup(self):
+        self.gpu.temp = 42
+        self.control.tick(0)
+        self.assertEqual(self.gpu.manual, {0: 100, 1: 100})
+        self.control.tick(10)
+        self.assertEqual(self.gpu.manual, {0: 100, 1: 100})
+        self.control.restore()
+        self.assertFalse(self.gpu.manual)
+
+    def test_first_heartbeat_starts_fan(self):
+        self.gpu.temp = 42
+        self.a.send(b"M")
+        self.a.close()
+        self.assertTrue(self.serve())
+        self.assertCountEqual(self.gpu.resets, [0, 1])
+
+    def test_trial_after_spinup(self):
+        # Keep the lease live for longer than the ten-second startup boost.
+        self.gpu.temp = 60
+        targets = []
+        packets = [b"M"] * 5 + [b"T"] * 4 + [b"M"] * 3
+        for packet in packets:
+            self.a.send(packet)
+        self.a.close()
+        ticks = iter([0] + list(range(0, 26, 2)))
+        def clock():
+            targets.append(self.control.target)
+            return next(ticks)
+        self.assertTrue(self.serve(clock=clock))
+        self.assertEqual(targets[7:11], [100] * 4)
+        self.assertEqual(targets[-1], 100)
+        self.assertFalse(self.gpu.manual)
+
+    def test_trial_expiry(self):
+        self.gpu.temp = 42
+        self.a.send(b"T")
+        self.assertTrue(self.serve(clock=iter([0, 0.1, 3.1]).__next__))
+        self.assertCountEqual(self.gpu.resets, [0, 1])
+
+    def test_full_speed_during_mining_and_cooling(self):
+        for now, temp in enumerate([42, 55, 65, 73, 78, 79, 72, 60, 42]):
             self.gpu.temp = temp
-            self.control.tick(now)
-            self.assertEqual(self.control.target, target)
+            self.control.tick(now * 10)
+            self.assertEqual(self.gpu.manual, {0: 100, 1: 100})
+        self.control.restore()
         self.assertFalse(self.gpu.manual)
 
     def test_disconnect(self):

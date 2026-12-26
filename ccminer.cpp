@@ -60,6 +60,7 @@
 #endif
 
 #include "miner.h"
+#include "core/gpu/monitor_sync.h"
 #include "algos.h"
 #include "core/api/api_control.h"
 #include "algos/sia/sia-rpc.h"
@@ -515,8 +516,8 @@ Options:\n\
       --neb-dataset=PATH nebhash dataset file (default: neb-datasets.bin)\n\
       --mercahash-fan-start [INDEX|GPU-UUID]  Start Linux fan watchdog (auto for one GPU)\n\
       --mercahash-fan-helper  Auto-start or reuse Linux MercaHash fan watchdog (sudo)\n\
-      --mercahash-fan   Automatic fan control for MercaHash (Linux NVML)\n\
-      --max-temp=N      Pause at GPU temperature N (MercaHash 78 C, EmberPow 80 C, 0 disables)\n\
+      --mercahash-fan   Full fan speed during MercaHash mining and cooling (Linux NVML)\n\
+      --max-temp=N      Pause at GPU temperature N (MercaHash and EmberPow 80 C, 0 disables)\n\
                         EmberPow reduces load starting 5 C below this limit\n\
       --resume-temp=N   Resume after cooling (MercaHash 3 C, EmberPow 10 C below limit)\n\
       --max-rate=N[KMG] Only mine if net hashrate is less than specified value\n\
@@ -906,11 +907,11 @@ static void *watch(void *)
 			const unsigned previous = card.target;
 			if (active && previous && (!temp || temp >= 150))
 				applog(LOG_WARNING, "GPU #%d: no temperature reading, releasing fan control", dev);
-			auto rc = card.update(api, temp, now);
+			auto rc = card.update(api, temp);
 			if (rc == NVML_ERROR_NO_PERMISSION && !card.owned && !card.x.selected &&
 			    active && card.x.select(hnvml, card.device, card.count)) {
 				applog(LOG_INFO, "GPU #%d: NVML fan permission denied, trying nvidia-settings", dev);
-				rc = card.update(api, temp, now);
+				rc = card.update(api, temp);
 			}
 			if (rc != NVML_SUCCESS) {
 				if (!card.disabled && card.x.selected)
@@ -2992,35 +2993,122 @@ extern "C" int emberpow_duty(int thr_id)
 	return effective_duty;
 }
 
+// Start the existing watchdog before the first CUDA scan. A failed
+// fan check leaves normal thermal protection and conservative startup.
+static bool mercahash_spinup(int thr)
+{
+#if defined(__linux__) && defined(USE_WRAPNVML)
+	const int dev = device_map[thr];
+	if (opt_mercahash_fan && hnvml && dev >= 0 && dev < MAX_GPUS) {
+		const auto start = mh_fan::millis();
+		gpulog(LOG_INFO, thr, "MercaHash: fan spin-up, target 100%%, waiting 3 s before mining");
+		while (!abort_flag && mh_fan::millis() - start < 3000) {
+			mh_fan::active_until[dev].store(mh_fan::millis() + 3000);
+			usleep(100000);
+		}
+		if (abort_flag) return false;
+		const unsigned speed = gpu_fanpercent(&thr_info[thr].gpu);
+		if (speed >= 90 && speed <= 100) {
+			gpulog(LOG_INFO, thr, "MercaHash: NVML fan %u%%, checking startup batch 96", speed);
+			return true;
+		}
+		gpulog(LOG_WARNING, thr, "MercaHash: startup batch 96 skipped, fan below 90%% or unavailable (NVML %u%%)", speed);
+		return false;
+	}
+#endif
+	if (!opt_quiet)
+		gpulog(LOG_INFO, thr, "MercaHash: startup batch 96 skipped, fan control disabled or unavailable");
+	return false;
+}
+
 // Keep the batch allocation and tuned CUDA graphs alive while cooling.
 static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::Meter &meter)
 {
 	using namespace std::chrono;
 #if defined(__linux__) && defined(USE_WRAPNVML)
 	const int dev = device_map[thr];
-	if (opt_mercahash_fan && dev >= 0 && dev < MAX_GPUS)
-		mh_fan::active_until[dev].store(mh_fan::millis() + 3000);
 #endif
-	const double limit = max_temp_configured ? opt_max_temp : 78.0;
-	if (limit <= 0) {
-		control = mh_runtime::Thermal{};
-		return true;
-	}
+	const double limit = max_temp_configured ? opt_max_temp : mh_runtime::Thermal::default_limit();
 	// Sample immediately after work, before the idle delay can hide a peak.
 	// Check again before launching if the delay was appreciable.
 	for (;;) {
 		const auto now = mh_runtime::Clock::now();
+#if defined(__linux__) && defined(USE_WRAPNVML)
+		if (opt_mercahash_fan && dev >= 0 && dev < MAX_GPUS)
+			mh_fan::active_until[dev].store(mh_fan::millis() + 3000);
+#endif
+		if (limit <= 0) {
+			control = mh_runtime::Thermal{};
+			return true;
+		}
 		double temp = 0;
 #ifdef USE_WRAPNVML
 		temp = gpu_temp(&thr_info[thr].gpu);
 #endif
 		if (!control.initialized && !control.missing && !control.cooling)
-			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V7, limit %.1f C", limit);
+			gpulog(LOG_INFO, thr, "MercaHash Adaptive Thermal Control V16, limit %.1f C", limit);
 		const int previous = control.duty;
 		const unsigned previous_cap = control.batch_cap();
 		const bool missing = control.missing;
+		const bool probing = control.trial.probing;
+		const int recovery = control.recovery.cap;
+		const unsigned candidate = control.sweep.candidate;
+		const bool armed = control.startup_armed;
+		const bool low_trial = control.low96.active;
+		control.tuned = mercahash_tuned_batch(thr);
 		control.update(temp, limit, opt_resume_temp, now);
+		if (control.low96.reported && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: batch 96 low-duty result %d%%, %.2f H/s over 3 intervals at %.0f C",
+			       control.low96.reported, control.low96.rate, temp);
+		if (control.low96.active && (!low_trial || control.low96.reported) && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: testing batch 96 at %d%% duty, %.0f C", control.duty, temp);
+		if (control.low96.reason && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: interrupted batch 96 at %d%% duty, %.0f C, reason: %s",
+			       control.low96.target, temp, control.low96.reason);
+		if (control.cooling_warning)
+			gpulog(LOG_WARNING, thr, "MercaHash cooling warning: %s, %.0f C after %.0f s paused, resume %.1f C. Check fan and heatsink.",
+			       control.cooling_warning, temp, duration<double>(now - control.pause_start).count(), control.resume_at);
+		if (control.saved_partial && !opt_quiet) {
+			const auto &p = control.partial96;
+			if (p.intervals)
+				gpulog(LOG_INFO, thr, "MercaHash: provisional batch 96, %.2f H/s including idle at %d%% duty (%u intervals, %u scans)",
+				       p.rate(), p.duty, p.intervals, p.scans);
+			else
+				gpulog(LOG_INFO, thr, "MercaHash: provisional batch 96, last scan %.1f ms at %d%% duty, insufficient intervals for H/s",
+				       p.scan_ms, p.duty);
+		}
+		if (control.stepped_up && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: thermal recovery %u -> %u after 30 s stable at %.0f C, duty %d%%, previous wall rate %.2f H/s",
+			       previous_cap, control.batch_cap(), temp, control.duty, control.history.get(control.batch_cap()).rate());
+		if (control.emergency && !previous && control.duty)
+			gpulog(LOG_WARNING, thr, "MercaHash: emergency batch 8 after thermal trip at minimum duty");
+		if (control.cancel_reason)
+			gpulog(LOG_INFO, thr, "MercaHash: %s %u at %.0f C, reason: %s",
+			       armed ? "skipped startup batch" : candidate ? "cancelled batch trial" : "released selected batch",
+			       armed ? 96u : candidate ? candidate : previous_cap, temp, control.cancel_reason);
+		if (control.cancel_reason && control.wide.preferred && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: retained batch 96 result %.2f H/s at %d%% duty",
+			       control.wide.rate, control.wide.duty);
+		if (!candidate && control.sweep.candidate && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: starting batch trial %u at %d%% duty, %.0f C",
+			       control.sweep.candidate, control.duty, temp);
+		if (control.sweep.reported && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: batch %u at %d%% duty, %.2f H/s including idle, %s %u",
+			       control.sweep.reported, control.sweep.duty, control.sweep.rate,
+			       control.sweep.candidate ? "testing" : "selected",
+			       control.sweep.candidate ? control.sweep.candidate : control.sweep.best);
 		meter.observe(temp, control.cooling, now);
+		if (recovery != control.recovery.cap && !opt_quiet) {
+			if (control.recovery.cap)
+				gpulog(LOG_INFO, thr, "MercaHash: recovery duty cap %d%%, %s",
+				       control.recovery.cap, control.cooling ? "thermal trip" : "wall rate review");
+			else
+				gpulog(LOG_INFO, thr, "MercaHash: thermal recovery complete, resuming gradual ramp");
+		}
+		if (probing && control.trial.accepted && !opt_quiet)
+			gpulog(LOG_INFO, thr, "MercaHash: batch %u -> %u confirmed, %.2f -> %.2f H/s including idle",
+			       control.trial.base, control.batch_cap(), 1000.0 * control.trial.base / control.trial.baseline_ms,
+			       1000.0 * control.batch_cap() * control.trial.trials / control.trial.trial_ms);
 		// A reduction can happen between two rate-limited status lines.
 		if (control.duty && control.batch_cap() < previous_cap) {
 			char old_cap[24] = "tuned";
@@ -3030,7 +3118,7 @@ static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::M
 			       control.reduction ? control.reduction : "thermal recovery");
 			control.next_log = now + seconds(2);
 		} else if (control.duty_first && control.duty < previous && now >= control.next_log) {
-			gpulog(LOG_INFO, thr, "MercaHash: %.0f C, keeping batch %u, duty %d%% -> %d%%, scan %.1f ms over %.1f ms target",
+			gpulog(LOG_INFO, thr, "MercaHash: %.0f C, keeping batch %u, duty %d%% -> %d%%, scan %.1f ms, target %.1f ms",
 			       temp, control.last_batch, previous, control.duty, control.measured_ms, control.budget_ms);
 			control.next_log = now + seconds(2);
 		} else if (control.missing && !missing)
@@ -3038,7 +3126,7 @@ static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::M
 		else if (!control.missing && (missing || (previous == 0) != (control.duty == 0) ||
 		         ((previous != control.duty || previous_cap != control.batch_cap()) && now >= control.next_log))) {
 			if (!control.duty)
-				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty 0%% (cooling), reason: thermal limit %.1f C", temp, limit);
+				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty 0%% (cooling), reason: thermal limit %.1f C, resume %.1f C", temp, limit, control.resume_at);
 			else if (control.batch_cap() == UINT32_MAX)
 				gpulog(LOG_INFO, thr, "MercaHash: %.0f C, target duty %d%%, tuned batch", temp, control.duty);
 			else
@@ -3057,8 +3145,9 @@ static bool mercahash_ready(int thr, mh_runtime::Thermal &control, mh_runtime::M
 // Completed work snapshots for a timed benchmark, guarded by stats_lock.
 static mh_runtime::Meter mh_sessions[MAX_GPUS];
 static mh_runtime::Rolling mh_history[MAX_GPUS];
+static mh_runtime::BatchHistory mh_batches[MAX_GPUS];
 
-static void mercahash_stats(int thr, mh_runtime::Meter &meter, uint32_t height,
+static void mercahash_stats(int thr, mh_runtime::Meter &meter, const mh_runtime::BatchHistory &batches, uint32_t height,
                             mh_runtime::Clock::time_point now)
 {
 	const double seconds = std::chrono::duration<double>(now - meter.window).count();
@@ -3069,16 +3158,21 @@ static void mercahash_stats(int thr, mh_runtime::Meter &meter, uint32_t height,
 		meter.hashes = meter.found = 0;
 	}
 	mh_sessions[thr] = meter;
+	mh_batches[thr] = batches;
 	auto &history = mh_history[thr];
 	history.record(now, meter.total);
-	char report[160] = {};
+	char report[160] = {}, duty_report[160] = {};
 	if (!opt_quiet && meter.elapsed(now) >= 60 && now >= history.next_report) {
 		history.format(report, sizeof(report), now, meter.elapsed(now));
+		meter.format_duty(duty_report, sizeof(duty_report), now, false);
+		meter.report_gpu = meter.gpu;
+		meter.report_elapsed = meter.elapsed(now);
 		history.next_report = now + std::chrono::seconds(15);
 	}
 	thr_hashrates[thr] = stats_get_speed(thr, meter.average(now));
 	pthread_mutex_unlock(&stats_lock);
 	if (*report) gpulog(LOG_INFO, thr, "%s", report);
+	if (*duty_report) gpulog(LOG_INFO, thr, "%s", duty_report);
 }
 
 static void mercahash_summary()
@@ -3086,19 +3180,39 @@ static void mercahash_summary()
 	for (int i = 0; i < opt_n_threads; ++i) {
 		pthread_mutex_lock(&stats_lock);
 		const auto session = mh_sessions[i];
+		auto batches = mh_batches[i];
 		const auto now = mh_runtime::Clock::now();
 		char report[160];
 		mh_history[i].format(report, sizeof(report), now, session.elapsed(now));
 		pthread_mutex_unlock(&stats_lock);
 		if (!session.active) continue;
+		batches.record(now, 0); // include a final unfinished cooling interval
 		char temperatures[96] = "temperature unavailable";
 		if (session.valid_seconds > 0)
 			snprintf(temperatures, sizeof(temperatures), "avg %.1f C, peak %.0f C",
 			         session.degree_seconds / session.valid_seconds, session.peak_temp);
-		gpulog(LOG_NOTICE, i, "MercaHash V7 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
+		gpulog(LOG_NOTICE, i, "MercaHash V16 summary: %.2f H/s, %" PRIu64 " hashes in %.2f s, %u thermal pauses, %.2f s cooling, %s",
 		       session.average(now), session.total, session.elapsed(now), session.pauses,
 		       session.cooling_seconds(now), temperatures);
 		gpulog(LOG_NOTICE, i, "%s", report);
+		session.format_duty(report, sizeof(report), now, true);
+		const double other = session.elapsed(now) - session.gpu - session.verification - session.cooling_seconds(now);
+		gpulog(LOG_NOTICE, i, "%s, CPU verify %.2f s, idle/other %.2f s, cooling %.2f s",
+		       report, session.verification, other > 0 ? other : 0, session.cooling_seconds(now));
+		if (!opt_quiet) {
+			for (unsigned n = 8; n <= 120; n += 8) {
+				const auto &r = batches.get(n);
+				if (!r.samples) continue;
+				gpulog(LOG_INFO, i, "MercaHash batch %u: recent %.2f H/s including idle and cooling (%u full scans, %.2f s total)",
+				       n, r.rate(), r.samples, batches.totals[n / 8].seconds);
+				for (int duty = 1; duty <= 15; ++duty) {
+					const auto &pair = batches.by_duty[n / 8][duty];
+					if (pair.seconds > 0)
+						gpulog(LOG_INFO, i, "MercaHash batch %u duty %d%%: %.2f H/s over %.2f s including idle and cooling, actual duty %.2f%%",
+						       n, duty, pair.hashes / pair.seconds, pair.seconds, 100 * pair.gpu / pair.seconds);
+				}
+			}
+		}
 	}
 }
 
@@ -3264,6 +3378,7 @@ static void *miner_thread(void *userdata)
 				pthread_mutex_lock(&stats_lock);
 				mh_sessions[thr_id] = mh_meter;
 				mh_history[thr_id] = mh_runtime::Rolling{};
+				mh_batches[thr_id] = mh_runtime::BatchHistory{};
 				pthread_mutex_unlock(&stats_lock);
 			}
 			mh_pending = false;
@@ -3775,13 +3890,17 @@ static void *miner_thread(void *userdata)
 		}
 
 		if (opt_algo == ALGO_MERCAHASH) {
+			if (!mh_meter.active) {
+				mh_thermal.startup_armed = mercahash_spinup(thr_id);
+				if (abort_flag) break;
+			}
 			mh_meter.begin(mh_runtime::Clock::now());
 			if (!mercahash_ready(thr_id, mh_thermal, mh_meter)) {
 				mh_pending = true;
 				if (!firstwork_time) firstwork_time = time(NULL);
 				if (!session_start_time) session_start_time = time(NULL);
 				usleep(mh_thermal.missing ? 1000000 : 200000);
-				mercahash_stats(thr_id, mh_meter, work.height, mh_runtime::Clock::now());
+				mercahash_stats(thr_id, mh_meter, mh_thermal.history, work.height, mh_runtime::Clock::now());
 				pthread_mutex_lock(&stats_lock);
 				double total = 0;
 				for (int i = 0; i < opt_n_threads; ++i) total += thr_hashrates[i];
@@ -3929,8 +4048,7 @@ static void *miner_thread(void *userdata)
 			gpu_led_on(dev_id);
 
 		if (cgpu && loopcnt > 1) {
-			cgpu->monitor.sampling_flag = true;
-			pthread_cond_signal(&cgpu->monitor.sampling_signal);
+			gpu_monitor::set_sampling(cgpu->monitor, true);
 		}
 
 		hashes_done = 0;
@@ -4383,16 +4501,17 @@ static void *miner_thread(void *userdata)
 		timeval_subtract(&diff, &tv_end, &tv_start);
 
 		if (cgpu && diff.tv_sec) { // stop monitoring
-			cgpu->monitor.sampling_flag = false;
+			gpu_monitor::set_sampling(cgpu->monitor, false);
 		}
 
 		if (opt_algo == ALGO_MERCAHASH) {
 			const auto now = mh_runtime::Clock::now();
 			const double verify = mercahash_verify_seconds(thr_id);
+			const double gpu_time = mercahash_gpu_seconds(thr_id);
 			// A full share buffer may return before the end of the launched batch.
-			mh_thermal.record_batch(mh_scan_start, now, verify, rc == MAX_NONCES ? 0 : hashes_done);
-			mh_meter.add(hashes_done, rc, verify);
-			mercahash_stats(thr_id, mh_meter, work.height, now);
+			mh_thermal.record_batch(mh_scan_start, now, verify, hashes_done, rc != MAX_NONCES, gpu_time);
+			mh_meter.add(hashes_done, rc, verify, gpu_time);
+			mercahash_stats(thr_id, mh_meter, mh_thermal.history, work.height, now);
 		} else if (diff.tv_usec || diff.tv_sec) {
 			double dtime = (double) diff.tv_sec + 1e-6 * diff.tv_usec;
 
@@ -6538,6 +6657,22 @@ int main(int argc, char *argv[])
 	}
 #endif
 
+	/* Initialize every device and wait primitive before the monitor runs. */
+	for (i = 0; i < opt_n_threads; i++) {
+		thr = &thr_info[i];
+
+		thr->id = i;
+		thr->gpu.thr_id = i;
+		thr->gpu.gpu_id = (uint8_t) device_map[i];
+		thr->gpu.gpu_arch = (uint16_t) device_sm[device_map[i]];
+		thr->q = tq_new();
+		if (!thr->q)
+			return EXIT_CODE_SW_INIT_ERROR;
+
+		pthread_mutex_init(&thr->gpu.monitor.lock, NULL);
+		pthread_cond_init(&thr->gpu.monitor.sampling_signal, NULL);
+	}
+
 	/* Control core. Initialised before the API thread so a request arriving
 	 * on the first accept already sees a consistent state block. */
 	api_ctl_init(opt_api_control, opt_api_control_min_interval, opt_api_control_park_timeout);
@@ -6594,18 +6729,6 @@ int main(int argc, char *argv[])
 	/* start mining threads */
 	for (i = 0; i < opt_n_threads; i++) {
 		thr = &thr_info[i];
-
-		thr->id = i;
-		thr->gpu.thr_id = i;
-		thr->gpu.gpu_id = (uint8_t) device_map[i];
-		thr->gpu.gpu_arch = (uint16_t) device_sm[device_map[i]];
-		thr->q = tq_new();
-		if (!thr->q)
-			return EXIT_CODE_SW_INIT_ERROR;
-
-		pthread_mutex_init(&thr->gpu.monitor.lock, NULL);
-		pthread_cond_init(&thr->gpu.monitor.sampling_signal, NULL);
-
 		if (unlikely(pthread_create(&thr->pth, NULL, miner_thread, thr))) {
 			applog(LOG_ERR, "thread %d create failed", i);
 			return EXIT_CODE_SW_INIT_ERROR;
@@ -6626,19 +6749,22 @@ int main(int argc, char *argv[])
 	if (opt_mercahash_fan) mh_fan::stop();
 #endif
 
-	/* wait for mining threads */
-	for (i = 0; i < opt_n_threads; i++) {
-		struct cgpu_info *cgpu = &thr_info[i].gpu;
-		if (monitor_thr_id != -1 && cgpu) {
-			pthread_cond_signal(&cgpu->monitor.sampling_signal);
-		}
-		pthread_join(thr_info[i].pth, NULL);
+	// No further work replies can arrive. Wake blocked workers and all
+	// monitor waits before joining any of them, including idle devices.
+	for (i = 0; i < opt_n_threads; ++i) {
+		if (monitor_thr_id != -1)
+			gpu_monitor::wake_shutdown(thr_info[i].gpu.monitor);
+		tq_push(thr_info[i].q, NULL);
 	}
+	for (i = 0; i < opt_n_threads; ++i)
+		pthread_join(thr_info[i].pth, NULL);
 
 	if (monitor_thr_id != -1) {
 		pthread_join(thr_info[monitor_thr_id].pth, NULL);
 		//tq_free(thr_info[monitor_thr_id].q);
 	}
+	if (opt_algo == ALGO_MERCAHASH && !opt_quiet)
+		applog(LOG_INFO, "MercaHash workers and GPU monitor stopped");
 
 	if (opt_debug)
 		applog(LOG_DEBUG, "workio thread dead, exiting.");

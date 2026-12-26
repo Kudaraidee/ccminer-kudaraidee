@@ -287,77 +287,87 @@ MercaHash V2 (Mercatura)
 Run a five-minute offline benchmark on GPU 0 with
 `./ccminer -a mercahash -d 0 --benchmark --time-limit=300`.
 
-Adaptive Thermal Control V7 checks each GPU between batches and about every
-200 ms while cooling. The default pause threshold is 78°C. Mining resumes at
-75°C or below. Temperature readings take priority over trend estimates.
-The default maximums before trend and recovery adjustments are
+Adaptive Thermal Control V16 pauses a GPU at **80°C** and resumes at
+**72°C** by default. It checks the temperature between launches and
+about every 200 ms while cooling. It cannot interrupt an in-flight scan.
+A temperature jump can skip intermediate sizes. If a sensor fails, the
+worker pauses. A warning appears if cooling takes 30 seconds or the card
+trips again within 30 seconds of restarting.
 
-| Temperature | Maximum duty | Maximum hashes per batch |
+After CUDA tuning, V16 lowers duty to retain large batches. For a
+96-hash winner the default ceilings are as follows. Recovery, scan time
+and temperature trends can lower these values further.
+
+| GPU temperature | Maximum batch | Maximum duty |
 |---|---:|---:|
-| Below 70°C | 100% | Tuned size |
-| 70–71°C | 95% | Tuned size |
-| 72–73°C | 90% | Tuned size |
-| 74°C | 80% | 32 |
-| 75°C | 65% | 32 |
-| 76°C | 50% | 32 |
-| 77°C | 20% | 16 |
-| 78°C or higher | Paused | 0 |
+| Up to 70°C | 96 | 15% |
+| 71–73°C | 96 | 8% |
+| 74–75°C | 96 | 7% |
+| 76°C | 96 | 5% |
+| 77°C | 64 | 4% |
+| 78°C | 32 | 3% |
+| 79°C | 16 | 3% |
+| 80°C or higher | Paused | 0% |
 
-V7 starts mining with a cap of 16 hashes and 40% duty (25% at 76°C,
-20% at 77°C). The startup self-test still runs all seven vectors in a
-small batch even when the cached tuned size is larger. With stable readings,
-duty can increase by five points after two seconds and at most once per
-second thereafter. The first batch increase to 24 is possible after three
-seconds and the next to 32 at least five seconds later. A batch increase
-defers a simultaneous duty increase. Below 74°C, a cool card can continue
-toward its tuned size.
+After the initial comparison, when the controller can run 96 hashes,
+it tests 3%, 4% and 5% duty in order. Each setting needs three full
+start-to-start intervals at that duty. Look for `batch 96 low-duty result`.
+Each setting has a 60-second timeout. Heat, sensor gaps, slow scans or a
+lower batch limit interrupt the trial. The worker keeps completed results
+and waits at least 30 seconds before retrying the unfinished setting.
+Normal duty control resumes after the last setting.
 
-A rise of at least 2°C between one-second peak samples reduces the duty
-ceiling by up to ten percentage points for two seconds within 8°C of the limit.
-At 77°C with duty already at or below 30%, the controller learns a lower
-ceiling in five-point steps at most once every five seconds, down to 15%.
-It raises that ceiling by five points at a time after five seconds at or
-below 75°C without a rapid rise. Each GPU tracks its own ceiling in memory.
+Each recovery step needs a full scan and 30 continuous seconds of stable
+or falling temperatures. A rebound more than 1°C above the lowest reading
+in the window, rapid warming, sensor gaps over two seconds, slow scans
+over 150 ms and batch changes restart the timer. Recovery requires
+77°C or below for 16 or 32, 76°C for 64 and 74°C for 96. These thresholds
+move with the configured limit. Duty rises by at most one percentage
+point every five seconds and stays unchanged or falls on batch changes.
 
-V7 measures scan wall time minus CPU verification. It skips the first
-timing (setup and self-test) and scans that fill the share buffer early.
-At the default limit, target scan times are 150 ms at 70–73°C, 110 ms at
-74°C, 85 ms at 75°C, 60 ms at 76°C and 40 ms at 77°C.
+After a thermal pause the tuned controller starts at 16 hashes and
+3% duty for 30 seconds. A trip after a 16-hash scan at 3% duty triggers
+emergency batch 8 on restart. It retries 16 after a stable window.
+CUDA tuning, the initial fixed-duty comparison, smaller device allocations
+and short nonce ranges are separate from these recovery steps.
 
-For full 16, 24 and 32 hash batches over budget, V7 first reduces duty by
-up to five percentage points, subject to the existing temperature ceilings.
-It holds that reduction for two seconds after the last slow scan. At 77°C the controller
-caps work at 16 hashes and lowers duty to 20% or less. A normal 89–92 ms
-scan at this temperature does not by itself force an established 16-hash
-batch down to eight. An unconfirmed trial can still revert to eight. Scans over budget and
-over 100 ms must persist for at least three seconds and three consecutive
-full scans before a step down. Larger batches and scans above 150 ms in the controlled range can trigger
-immediate reductions. At 78°C the worker pauses regardless of scan time. An in-flight
-scan cannot be interrupted.
+With fan control enabled, the miner requests full fan speed and waits
+three seconds before the small initial scan and seven-vector self-test.
+If NVML reports at least 90% fan speed, CUDA has tuned to at least 96
+and there is at least 7°C of stable headroom, the first comparison
+runs 96, 16, 32 and 64 hashes at up to 10% duty. Otherwise the normal comparison
+can try 16, 32, 64 and 96 at up to 15% duty, subject to the tuned limit.
+Each size is timed over three full intervals after a warm-up completion.
+The larger size needs at least 5% more H/s. The comparison expires after
+45 seconds. Interruptions produce a reason in the log. Incomplete 96-hash
+measurements can prioritize a fresh trial but cannot confirm a winner.
 
-After a thermal pause, duty starts at up to 40% with at most 16 hashes.
-A trip on a small batch or repeated overheating within 30 seconds can
-reduce this to eight. Each GPU remembers its own duty and batch limits.
-After a reduction, V7 normally waits for five seconds of headroom at 75°C
-or below without a rapid rise before probing the next size. Full scans up
-to 95 ms can recover from 16 to 24 and then 32. Other growth normally
-requires 15% timing headroom in the controlled range. Gaps over two seconds
-restart the wait. Smaller tuned sizes and nonce ranges always take priority.
+Each worker remembers completed comparisons and tracks recent throughput
+separately for each full batch size. It counts time from one scan start
+to the next, charging idle time and cooling to the preceding size. After
+60 accumulated seconds for a size, older work and elapsed time receive
+half weight when another sample arrives. Short nonce tails and incomplete
+scans are excluded. Once both sizes have at least three samples and five
+seconds of data, an upward step needs a 5% gain. It compares results at
+the current duty first when both have enough data, then recent throughput.
+Otherwise the controller considers same-duty trial results. It allows a
+new attempt after a size has gone unused for 60 seconds, provided the
+temperature and timing checks pass. A timed run also logs recent H/s and
+the full scan count and total time per size unless quiet. For duty values
+from 1% to 15%, the summary also reports cumulative wall time and H/s
+for each batch and duty pair, including subsequent idle and cooling time.
 
-A `keeping batch` line records a duty adjustment. A lower thermal batch cap
-is logged immediately with the old and new caps, duty, temperature, scan
-time and reason. A short nonce range alone does not change the thermal cap.
+`MercaHash actual duty` divides completed mining time measured with CUDA
+events by elapsed wall time. This includes stream transfers and kernels,
+excludes the self-test and CPU verification, and is specific to this worker.
+The first interval covers about a minute, followed by roughly 15-second
+intervals. The timed summary gives session and per-setting duty. Idle/other
+includes pacing, setup, host overhead and waiting for jobs. CPU verification
+and thermal pauses are reported separately.
 
-At the eight-hash floor, the normal scan budget can prevent recovery.
-V7 can try 16 hashes after ten seconds with at least 2°C of headroom,
-no rapid rise or sampling gaps and at least four eight-hash measurements.
-It compares three 16-hash scans to the moving average at eight. It keeps
-16 only for a gain of at least 5% in hashes per scan second. A scan over
-100 ms during a trial ends it. Once accepted, 16 follows the normal duty-first policy. A failed comparison delays
-the next trial for 30 seconds. At 76°C a stable card can recover from 15%
-to 20% duty separately. The extra allowance ends at 77°C. At 78°C the
-pause takes precedence over probing. These thresholds follow the configured
-temperature limit. A hot GPU may still need to stay at 8 hashes and 15%.
+The recovery controller can reduce duty from 10% down to 7% on repeated
+trips. It reviews throughput over intervals of at least 60 seconds and
+undoes a duty increase if the next interval loses more than 5%.
 
 After one minute each worker reports trailing 1, 5 and 10 minute H/s
 about every 15 seconds unless quiet. Each window counts hashes completed
@@ -366,11 +376,13 @@ An incomplete window shows `--`. History resets on a pool or algorithm
 switch. The timed summary also prints these rates.
 
 The GPU log includes batch size, duty and scan time. With `--time-limit`,
-look for `MercaHash V7 summary` at timeout in pool or benchmark mode.
-It reports completed hashes per elapsed second including cooling, thermal
+look for `MercaHash V16 summary` at timeout in pool or benchmark mode.
+With normal logging, `MercaHash workers and GPU monitor stopped` confirms
+that the worker and monitoring threads have finished.
+The summary reports completed hashes per elapsed second including cooling, thermal
 pause count and duration (including an unfinished pause), and time-weighted
 mean and peak sampled temperatures. The mean excludes unavailable readings
-and gaps over two seconds. V7 does not automatically change power limits.
+and gaps over two seconds. V16 does not automatically change power limits.
 
 The driver controls the fan by default.
 A missing temperature reading pauses that worker. Set `--max-temp` and
@@ -381,22 +393,11 @@ the miner's thermal control. Temperatures can overshoot between readings.
 
 Add `--mercahash-fan` to use NVML for the selected GPUs during MercaHash.
 For example, run `./ccminer -a mercahash -d 0 --mercahash-fan --benchmark --time-limit=300`.
-The thermal pause and resume thresholds remain independent of the fan curve.
-
-| GPU temperature | Fan speed target |
-|---|---|
-| Below 50°C | Driver control |
-| 50–55°C | 50% |
-| 65°C | 70% |
-| 70°C | 80% |
-| 73°C | 86% |
-| 74°C or higher | 100% |
-
-Both the helper and built-in controller add two percentage points per degree
-from 55°C to 73°C and request full speed at 74°C. Restart any running helper
-after updating the script. Fan thresholds stay fixed when changing the thermal limit. The watchdog checks every 250 ms, raises the target immediately and
-reduces it by at most five points every five seconds while in manual mode.
-The target is a percentage of maximum speed, not a measured RPM.
+Both fan options request 100% throughout mining, batch trials and
+thermal pauses, including below 50°C. The watchdog checks activity every
+250 ms. Without either option the driver retains control. The startup
+check reads the percentage reported by NVML, which cannot verify physical
+RPM. Restart manually launched helpers when updating the miner.
 
 This requires NVML fan policy, count, set and reset APIs. If NVML denies
 permission before any fan has been changed, a single-GPU, single-fan system
@@ -444,8 +445,10 @@ also works. Use only trusted builds. Never grant passwordless Python access
 or run the network miner as root.
 
 The helper uses the system NVML library and Python standard library.
-It accepts only a fixed heartbeat over a local Linux socket from the user
-who invoked sudo. The miner verifies that the peer is root. Run one helper
+It accepts fixed one-byte heartbeats over a local Linux socket from
+the user who invoked sudo. V16 sends T throughout the session. The helper
+also accepts legacy M. Both request full speed and neither carries a
+user-specified speed. The miner verifies that the peer is root. Run one helper
 per GPU UUID. The helper flag takes precedence over direct fan control.
 If no helper is available the miner retries with normal thermal protection.
 Check the helper terminal for reported speeds and errors. A connection

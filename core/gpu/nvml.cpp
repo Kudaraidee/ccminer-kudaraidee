@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "miner.h"
+#include "core/gpu/monitor_sync.h"
 #include "core/gpu/nvml.h"
 #include "cuda_runtime.h"
 
@@ -2231,7 +2232,7 @@ void *monitor_thread(void *userdata)
 			uint32_t counter = 0;
 			int max_loops = 1000;
 
-			pthread_cond_wait(&cgpu->monitor.sampling_signal, &cgpu->monitor.lock);
+			if (!gpu_monitor::wait_for_scan(cgpu->monitor, abort_flag)) break;
 
 			do {
 				unsigned int tmp_clock=0, tmp_memclock=0;
@@ -2259,7 +2260,7 @@ void *monitor_thread(void *userdata)
 				usleep(50000);
 				if (abort_flag) goto abort;
 
-			} while (cgpu->monitor.sampling_flag && (--max_loops));
+			} while (gpu_monitor::sampling(cgpu->monitor) && (--max_loops));
 
 			cgpu->monitor.gpu_temp = (uint32_t) (tempC/counter);
 			cgpu->monitor.gpu_fan = fanpercent/counter;
@@ -2283,7 +2284,6 @@ void *monitor_thread(void *userdata)
 				cgpu->monitor.tm_displayed = (uint32_t)time(NULL);
 			}
 
-			pthread_mutex_unlock(&cgpu->monitor.lock);
 		}
 		usleep(500); // safety
 	}
